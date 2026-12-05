@@ -970,6 +970,20 @@ class SshChannel(threading.Thread):
             self._send_close(remote_id)
         return
 
+    def handle_transport_closed(self):
+        """
+            Handles the loss of the transport underneath the channel: nothing more can arrive or be sent, so the
+            channel is marked closed and every thread that waits on it is woken.  Readers blocked in :meth:`recv` /
+            :meth:`recv_stderr` see the end of the stream after the data that was already received, and senders
+            and requesters see the closed channel.  No SSH_MSG_CHANNEL_CLOSE is sent: there is no peer left.
+        """
+        with self._window_condition:
+            self.closed = True
+            self._window_condition.notify_all()
+
+        self._signal_end_of_stream()
+        return
+
     def _charge_local_window(self, data_length: int):
         """
             Takes received data out of the window we granted the peer.
@@ -1202,7 +1216,28 @@ class SshConnection:
             chan = self._find_channel(local_id)
             if chan is not None:
                 chan.handle_close()
+                # RFC 4254 section 5.3: once both sides have sent SSH_MSG_CHANNEL_CLOSE the channel number may be
+                # reused and nothing more arrives for it, so the channel is dropped from the table.  The peer's
+                # close is always the last message for a channel, whichever side closed first.  The channel
+                # object stays usable by its owner: data already received can still be read.
+                if chan._close_sent is True and chan._close_received is True:
+                    with self.lock:
+                        self.channels.pop(local_id, None)
         # Handle others...
+        return
+
+    def handle_transport_closed(self):
+        """
+            Called once by the transport when it closes for any reason (:meth:`SshTransport.close`, a read error,
+            the peer closing the connection or its SSH_MSG_DISCONNECT).  Ends every open channel so that no
+            thread stays blocked in a read on a connection that no longer exists.
+        """
+        with self.lock:
+            channels = list(self.channels.values())
+            self.channels.clear()
+
+        for chan in channels:
+            chan.handle_transport_closed()
         return
 
     def _find_channel(self, local_id: int) -> Optional[SshChannel]:

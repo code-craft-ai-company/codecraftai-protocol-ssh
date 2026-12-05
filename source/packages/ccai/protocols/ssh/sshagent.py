@@ -42,7 +42,9 @@ class SshAgent(SshBase):
         provides run patterning to help eliminate duplication of code associated with running SSH commands in loops.
     """
     def __init__(self, host: str, primary_credential: SshCredential, users: Optional[Dict[str, SshCredential]] = None, port: int = 22, jump: Union[str, SshJumpParams, None] = None,
-                 pty_params: Optional[dict] = None, called_id: Optional[str]=None, look_for_keys: bool = False, aspects: AspectsCmd = DEFAULT_CMD_ASPECTS):
+                 pty_params: Optional[dict] = None, called_id: Optional[str]=None, look_for_keys: bool = False,
+                 verify_host_keys: bool = True, known_hosts_path: Optional[str] = None,
+                 allow_legacy_algorithms: bool = False, aspects: AspectsCmd = DEFAULT_CMD_ASPECTS):
         """
             Initialize an :class:`SshAgent` instance.
 
@@ -54,10 +56,19 @@ class SshAgent(SshBase):
             :param pty_params: Parameters used when requesting a PTY.
             :param called_id: Friendly identifier for logging purposes.
             :param look_for_keys: Search for SSH keys in default locations.
+            :param verify_host_keys: If ``True`` (default) unknown host keys are rejected; pass ``False``
+                                     to auto-accept them for ephemeral lab devices (no MITM protection).
+            :param known_hosts_path: Optional known_hosts file loaded in addition to the user's one.
+            :param allow_legacy_algorithms: If ``False`` (default) the legacy SHA-1 based SSH algorithms
+                                            (diffie-hellman-group14-sha1, "ssh-rsa" signatures, hmac-sha1)
+                                            are not offered; pass ``True`` only for an old server that
+                                            supports nothing else.
             :param aspects: Default command aspects for operations.
         """
         SshBase.__init__(self, host, primary_credential, users=users, port=port, jump=jump,
-                         pty_params=pty_params, called_id=called_id, look_for_keys=look_for_keys, aspects=aspects)
+                         pty_params=pty_params, called_id=called_id, look_for_keys=look_for_keys,
+                         verify_host_keys=verify_host_keys, known_hosts_path=known_hosts_path,
+                         allow_legacy_algorithms=allow_legacy_algorithms, aspects=aspects)
         return
 
     def open_session(self, user: str = None, primitive: bool = False, pty_params: Optional[dict] = None, interactive=False, basis_session: Optional[SshSession] = None,
@@ -88,11 +99,15 @@ class SshAgent(SshBase):
             bs = basis_session
             session = SshSession(bs._host, session_credential, users=bs._users, port=bs._port,
                                  jump=bs._jump, pty_params=pty_params, interactive=interactive,
-                                 basis_session=basis_session, look_for_keys=bs._look_for_keys, primitive=primitive, aspects=aspects)
+                                 basis_session=basis_session, look_for_keys=bs._look_for_keys, primitive=primitive,
+                                 verify_host_keys=bs._verify_host_keys, known_hosts_path=bs._known_hosts_path,
+                                 allow_legacy_algorithms=bs._allow_legacy_algorithms, aspects=aspects)
         else:
             session = SshSession(self._host, session_credential, users=self._users, port=self._port,
                                  jump=self._jump, pty_params=pty_params, interactive=interactive,
-                                 look_for_keys=self._look_for_keys, primitive=primitive, aspects=aspects)
+                                 look_for_keys=self._look_for_keys, primitive=primitive,
+                                 verify_host_keys=self._verify_host_keys, known_hosts_path=self._known_hosts_path,
+                                 allow_legacy_algorithms=self._allow_legacy_algorithms, aspects=aspects)
         return session
 
     def open_tunnel(self, local_port: int = 0, remote_host: str = 'localhost', remote_port: int = 5432) -> SshTunnel:

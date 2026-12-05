@@ -15,6 +15,7 @@ from typing import Callable, Optional, Tuple
 
 from ccai.xmodules.xlogging.enhancedloggers import getEnhancedLogger
 import os
+import re
 import shlex
 import stat
 import time
@@ -23,7 +24,7 @@ from ccai.protocols.ssh.sshclient import SshClient
 from ccai.protocols.ssh.sshconnection import SshChannel
 from ccai.protocols.ssh.sshsftp import SshSFTPClient, SshSFTPAttributes
 
-from ccai.errors.exceptions import CommandError
+from ccai.errors.exceptions import CommandError, ProtocolError, UnExpectedSessionClosureError
 
 from ccai.xmodules.xformatting import indent_lines, format_command_result
 
@@ -36,6 +37,30 @@ from ccai.protocols.ssh.sshconst import (
 )
 
 logger = getEnhancedLogger()
+
+# Command output is decoded as UTF-8 with this error handler by default.  It keeps bytes that are not valid
+# UTF-8 as lone surrogates, so binary or mis-encoded output never raises and can be re-encoded losslessly.
+# The value matches ``ccai.interop.aspects.DEFAULT_DECODE_ERRORS``; it is defined here so this package does
+# not need an interop release that has the 'decode_errors' aspect.
+DEFAULT_OUTPUT_DECODE_ERRORS = "surrogateescape"
+
+# The entry type labels for the type characters of an 'ls -l' listing (the first character of the mode).
+LISTING_ENTRY_TYPES = {
+    '-': "file",
+    'd': "dir",
+    'l': "link",
+    'c': "char",
+    'b': "block",
+    'p': "fifo",
+    's': "socket",
+    'D': "door"
+}
+
+# Bracketed paste mode switches that bash (5.1 and later) writes around each command line on a terminal.
+REGEX_BRACKETED_PASTE_TOGGLE = re.compile(rb"\x1b\[\?2004[hl]")
+
+# Terminal control sequences (CSI and OSC) that a shell on a pty may mix into the reply to a command.
+REGEX_TERMINAL_ESCAPE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
 
 
 def lookup_entry_type(pdir: str, ename: str, finfo: SshSFTPAttributes) -> str:
@@ -76,7 +101,9 @@ def primitive_list_directory(ssh_client: SshClient, directory: str) -> dict:
 
         :returns: A dictionary with the information about the items in the target directory.
     """
-    entries = None
+    # Default to an empty dict (not None) so the '-> dict' contract holds even on a
+    # permission-denied directory; callers iterate .values() unconditionally.
+    entries = {}
 
     ls_cmd = "ls -al %s" % shlex.quote(directory)
 
@@ -186,14 +213,14 @@ def primitive_parse_directory_listing(listing_dir:str, content: str) -> dict:
             perms = mgroups[0]
 
             perms_tc = perms[0]
-            etype = None
             link_target = None
-            if perms_tc == '-':
-                etype = "file"
-            elif perms_tc == 'd':
-                etype = "dir"
-            elif perms_tc == 'l':
-                etype = "link"
+            etype = LISTING_ENTRY_TYPES.get(perms_tc)
+            if etype is None:
+                # An entry type this parser has no label for must not make the whole directory unlistable.
+                logger.warning("Unknown directory listing entry type. dir=%s tc=%s name=%s" % (listing_dir, perms_tc, name))
+                etype = "unknown"
+
+            if etype == "link":
                 # For symlinks, the name field contains "linkname -> target"
                 # We need to find the last " -> " occurrence to properly separate them
                 arrow_pos = name.rfind(" -> ")
@@ -201,12 +228,6 @@ def primitive_parse_directory_listing(listing_dir:str, content: str) -> dict:
                     link_target = name[arrow_pos + 4:]  # +4 to skip " -> "
                     name = name[:arrow_pos]
                 # If no arrow, keep the original name (shouldn't happen in normal ls output)
-            elif perms_tc == 'c':
-                etype = "char"
-            elif perms_tc == 'b':
-                etype = "block"
-            else:
-                raise Exception("Unknown directory listing entry type. dir=%s tc=%s" % (listing_dir, perms_tc))
 
             dentry = {
                 "name": name,
@@ -419,7 +440,8 @@ def sftp_list_tree_recurse(sftp: SshSFTPClient, targetdir: str, userlookup: Call
 
 def ssh_execute_command(ssh_client: SshClient, command: str, pty_params=None,
                         inactivity_timeout: float=DEFAULT_SSH_TIMEOUT, inactivity_interval: float=DEFAULT_SSH_RETRY_INTERVAL,
-                        chunk_size: int=1024, input: Optional[str]=None, decode=True) -> Tuple[int, str, str]:
+                        chunk_size: int=1024, input: Optional[str]=None, decode=True,
+                        decode_errors: str=DEFAULT_OUTPUT_DECODE_ERRORS) -> Tuple[int, str, str]:
     """
         Runs a command on a remote server using the specified ssh_client.  We implement our own version of ssh_execute_command
         in order to have better control over the timeouts and to make sure all the checks are sequenced properly in order
@@ -430,6 +452,9 @@ def ssh_execute_command(ssh_client: SshClient, command: str, pty_params=None,
         :param inactivity_timeout: The timeout for the channel for the ssh transaction.
         :param inactivity_interval: The retry interval to wait for the channel to have data ready.
         :param chunk_size: The size of the chunks that are read during receive operations
+        :param input: Optional data to write to the standard input of the command.
+        :param decode: If True the output is decoded from UTF-8, otherwise the raw buffers are returned.
+        :param decode_errors: The error handler used to decode output that is not valid UTF-8.
 
         :returns: A tuple with the command result code, the standard output and the standard error output.
     """
@@ -473,6 +498,11 @@ def ssh_execute_command(ssh_client: SshClient, command: str, pty_params=None,
         while True:
             # Grab exit status ready before checking to see if stdout_ready or stderr_ready are True
             exit_status_ready = channel.exit_status_ready()
+            # The exit status can arrive before the last of the output (RFC 4254 section 6.10 puts no order on
+            # them), so the command's output is only complete once the peer has sent EOF or closed the channel.
+            # This is sampled before the data checks: whatever arrived ahead of the EOF / close is then still
+            # seen by the ready checks below and read before the loop ends.
+            output_ended = channel.eof_received is True or channel.closed is True
             stdout_ready = channel.recv_ready()
             stderr_ready = channel.recv_stderr_ready()
 
@@ -510,8 +540,9 @@ def ssh_execute_command(ssh_client: SshClient, command: str, pty_params=None,
                 channel.shutdown_write()
                 input_shutdown = True
 
-            # If we did not read any data this round and our exit status was ready, its time to exit
-            elif exit_status_ready:
+            # If we did not read any data this round, our exit status was ready and the peer has finished
+            # sending output, its time to exit
+            elif exit_status_ready and output_ended:
                 status = channel.recv_exit_status()
                 break
             # We didn't have any data to read and our exit status was not ready, go to sleep for interval
@@ -538,15 +569,48 @@ def ssh_execute_command(ssh_client: SshClient, command: str, pty_params=None,
 
     stdout = stdout_buffer
     if decode:
-        stdout = stdout_buffer.decode()
+        stdout = stdout_buffer.decode("utf-8", decode_errors)
     del stdout_buffer
 
     stderr = stderr_buffer
     if decode:
-        stderr = stderr_buffer.decode()
+        stderr = stderr_buffer.decode("utf-8", decode_errors)
     del stderr_buffer
 
     return status, stdout, stderr
+
+def redecode_output(text: str, decode_errors: str) -> str:
+    """
+        Re-applies a decode error handler to text that was decoded with the default
+        'surrogateescape' handler.  The conversion is lossless because 'surrogateescape' keeps
+        every undecodable byte.
+
+        :param text: Text decoded from UTF-8 with the 'surrogateescape' error handler.
+        :param decode_errors: The error handler to apply ('surrogateescape', 'replace', 'strict', ...).
+
+        :returns: The text as it would have been decoded with ``decode_errors``.
+    """
+    rtnval = text
+    if text is not None and decode_errors != DEFAULT_OUTPUT_DECODE_ERRORS:
+        rtnval = text.encode("utf-8", DEFAULT_OUTPUT_DECODE_ERRORS).decode("utf-8", decode_errors)
+    return rtnval
+
+def _drain_channel_stderr(ssh_channel: SshChannel, stderr_buffer: bytearray, chunk_size: int):
+    """
+        Moves whatever is buffered on the stderr stream of an interactive channel into ``stderr_buffer``
+        without waiting.  A pty channel merges stderr into stdout, so its stderr stream stays empty and
+        must never be waited on.
+
+        :param ssh_channel: The interactive :class:`SshChannel`.
+        :param stderr_buffer: The buffer to extend with the stderr data.
+        :param chunk_size: The size of the chunks to read.
+    """
+    rcv_data = ssh_channel.recv_stderr(chunk_size, timeout=0)
+    while len(rcv_data) > 0:
+        stderr_buffer.extend(rcv_data)
+        rcv_data = ssh_channel.recv_stderr(chunk_size, timeout=0)
+
+    return
 
 def _ssh_execute_command_in_channel_imp(ssh_channel: SshChannel, command: str, read_timeout: float=2, inactivity_timeout: float=DEFAULT_SSH_TIMEOUT, inactivity_interval: float=DEFAULT_SSH_RETRY_INTERVAL, chunk_size: int=1024) -> Tuple[bytearray, bytearray]:
     """
@@ -554,18 +618,15 @@ def _ssh_execute_command_in_channel_imp(ssh_channel: SshChannel, command: str, r
         
         :param ssh_channel: The :class:`SshChannel` object to utilize when running the command.
         :param command: The commandline to run.
-        :param read_timeout: Timeout for individual read operations.
-        :param inactivity_timeout: The timeout for the channel for the ssh transaction.
-        :param inactivity_interval: The retry interval to wait for the channel to have data ready.
+        :param read_timeout: The longest single wait on the channel.
+        :param inactivity_timeout: The time in seconds without any output after which a :class:`TimeoutError` is raised.
+        :param inactivity_interval: Unused, kept for signature compatibility.
         :param chunk_size: The size of the chunks that are read during receive operations
 
         :returns: A tuple with stdout_buffer and stderr_buffer as bytearrays.
     """
     stdout_buffer = bytearray()
     stderr_buffer = bytearray()
-
-    start_time = time.time()
-    end_time = start_time + inactivity_timeout
 
     # Assuming ssh_channel.send() handles encoding if needed, but it usually takes bytes. 
     # sshconnection.Channel.send takes bytes.
@@ -574,50 +635,52 @@ def _ssh_execute_command_in_channel_imp(ssh_channel: SshChannel, command: str, r
     # Bounded by the aspects' inactivity timeout in case the peer's channel window is exhausted.
     ssh_channel.send(command_bytes, timeout=inactivity_timeout)
 
-    stdout_pipe_timeout = 0
-    stderr_pipe_timeout = 0
+    # The command has completed when the output ends with the interactive prompt.  'read_timeout' only
+    # bounds a single wait on the channel; the command may stay silent for as long as 'inactivity_timeout'
+    # allows, and every byte received restarts the inactivity window.
+    last_activity = time.time()
     while True:
-        if stdout_pipe_timeout < 2:
-            rcv_data = ssh_channel.recv(chunk_size, timeout=read_timeout)
-            if rcv_data:
-                stdout_buffer.extend(rcv_data)
-                if rcv_data.endswith(INTERACTIVE_PROMPT_BYTES):
-                    stdout_pipe_timeout = 2
-            else:
-                 # Timeout or empty
-                 stdout_pipe_timeout += 1
+        # recv() returns no data both when nothing arrived within read_timeout and at the end of the stream.
+        rcv_data = ssh_channel.recv(chunk_size, timeout=read_timeout)
+        if len(rcv_data) > 0:
+            stdout_buffer.extend(rcv_data)
+            last_activity = time.time()
 
-        if stderr_pipe_timeout < 2:
-            # Do not wait for stderr: an interactive channel has a pty, which merges stderr into stdout, so waiting
-            # would only delay every command by the read timeout.  Stderr that arrives later is drained below.
-            rcv_data = ssh_channel.recv_stderr(chunk_size, timeout=0)
-            if rcv_data:
-                stderr_buffer.extend(rcv_data)
-            else:
-                stderr_pipe_timeout += 1
+        # Do not wait for stderr: an interactive channel has a pty, which merges stderr into stdout, so waiting
+        # would only delay every command by the read timeout.
+        _drain_channel_stderr(ssh_channel, stderr_buffer, chunk_size)
 
-        if stdout_pipe_timeout > 1 and stderr_pipe_timeout > 1:
+        # The prompt is looked for at the end of everything received, it can be split across packets.
+        if stdout_buffer.endswith(INTERACTIVE_PROMPT_BYTES):
             break
 
-        now_time = time.time()
-        if now_time > end_time:
-            errmsg = "Timeout while running command={}".format(command)
-            raise TimeoutError(errmsg)
+        if len(rcv_data) == 0 and (ssh_channel.closed is True or ssh_channel.eof_received is True):
+            errmsg = "The interactive SSH channel was closed while running command={}".format(command)
+            raise UnExpectedSessionClosureError(errmsg)
 
-    # Collect any stderr that arrived while stdout was still being read.
-    rcv_data = ssh_channel.recv_stderr(chunk_size, timeout=0)
-    while len(rcv_data) > 0:
-        stderr_buffer.extend(rcv_data)
-        rcv_data = ssh_channel.recv_stderr(chunk_size, timeout=0)
+        now_time = time.time()
+        if now_time - last_activity > inactivity_timeout:
+            errmsg = "Timeout while running command={}, no output for {} seconds.".format(command, inactivity_timeout)
+            raise TimeoutError(errmsg)
 
     return stdout_buffer, stderr_buffer
 
-def _process_channel_output(command: str, stdout_buffer: bytearray, stderr_buffer: bytearray) -> Tuple[str, str]:
+def _process_channel_output(command: str, stdout_buffer: bytearray, stderr_buffer: bytearray,
+                            decode_errors: str=DEFAULT_OUTPUT_DECODE_ERRORS) -> Tuple[str, str]:
     """
         Processes the stdout and stderr buffers from a channel command execution, validating that
         the command was echoed and terminated with the interactive prompt, then returning trimmed output.
+        Bracketed paste mode switches sent by the shell around each command line are removed.
+
+        :param command: The command that was run.
+        :param stdout_buffer: The raw output of the channel.
+        :param stderr_buffer: The raw error output of the channel.
+        :param decode_errors: The error handler used to decode output that is not valid UTF-8.
+
+        :returns: A tuple with the trimmed standard output and the standard error output.
     """
-    stdout = stdout_buffer.decode()
+    stdout_raw = REGEX_BRACKETED_PASTE_TOGGLE.sub(b"", bytes(stdout_buffer))
+    stdout = stdout_raw.decode("utf-8", decode_errors)
     if not stdout.startswith(command):
         errmsg = "The first line should have been an echo of our command."
         raise Exception(errmsg)
@@ -627,7 +690,7 @@ def _process_channel_output(command: str, stdout_buffer: bytearray, stderr_buffe
         raise Exception(errmsg)
 
     stdout = stdout[len(command):-len(INTERACTIVE_PROMPT)].strip()
-    stderr = stderr_buffer.decode()
+    stderr = bytes(stderr_buffer).decode("utf-8", decode_errors)
 
     return stdout, stderr
 
@@ -643,11 +706,18 @@ def _get_exit_status_in_channel(ssh_channel: SshChannel, *, read_timeout: float,
 
     status_stdout, _ = _process_channel_output("echo $?", status_stdout_buffer, status_stderr_buffer)
 
-    status = 1
-    if status_stdout.isdigit():
-        status = int(status_stdout)
-    else:
-        logger.warning("Could not parse exit status from: %s", status_stdout)
+    # Remove any remaining terminal escape sequences and carriage returns; the status is the last
+    # non-empty line of the reply.
+    status_text = REGEX_TERMINAL_ESCAPE.sub("", status_stdout).replace("\r", "\n")
+    status_lines = [line.strip() for line in status_text.split("\n") if len(line.strip()) > 0]
+
+    if len(status_lines) == 0 or not status_lines[-1].isdigit():
+        # Reporting an invented status (success or failure) would hide that the session is out of step with
+        # the shell; the caller has to know that the status is not known.
+        errmsg = "Unable to parse the exit status from the reply to 'echo $?': {!r}".format(status_stdout)
+        raise ProtocolError(errmsg)
+
+    status = int(status_lines[-1])
 
     return status
 
@@ -675,20 +745,16 @@ def ssh_execute_command_in_channel(ssh_channel: SshChannel, command: str, read_t
 
     status = 0  # Default to success
     if not status_check:
-        # Get exit status by running echo $? immediately after the command
-        try:
-            status = _get_exit_status_in_channel(
-                ssh_channel,
-                read_timeout=read_timeout,
-                inactivity_timeout=inactivity_timeout,
-                inactivity_interval=inactivity_interval,
-                chunk_size=chunk_size
-            )
-
-        except Exception as exc:
-            # If status check fails, log warning and assume failure
-            logger.warning("Failed to get exit status for command '%s': %s", command, exc)
-            status = 1
+        # Get exit status by running echo $? immediately after the command.  A failure to read it (a timeout,
+        # a closed channel, an unparsable reply) propagates: the command's status is then unknown, and
+        # reporting it as 1 would be indistinguishable from the command itself failing.
+        status = _get_exit_status_in_channel(
+            ssh_channel,
+            read_timeout=read_timeout,
+            inactivity_timeout=inactivity_timeout,
+            inactivity_interval=inactivity_interval,
+            chunk_size=chunk_size
+        )
 
     stdout, stderr = _process_channel_output(command, stdout_buffer, stderr_buffer)
 
