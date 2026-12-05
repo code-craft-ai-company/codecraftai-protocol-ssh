@@ -1,9 +1,14 @@
 """
 SFTP Protocol Implementation (Version 3)
 """
+import errno
+import os
+import stat
 import struct
 import logging
 import threading
+from typing import Optional
+
 from ccai.protocols.ssh import sshconstants
 from ccai.protocols.ssh.sshpacket import SshPacket
 
@@ -26,6 +31,27 @@ class SshSFTPAttributes:
 class SshSFTPError(Exception):
     pass
 
+class SshSFTPFileNotFoundError(SshSFTPError, FileNotFoundError):
+    """
+        The server answered SSH_FX_NO_SUCH_FILE.  It is also a :class:`FileNotFoundError`, so callers that were
+        written against ``paramiko.SFTPClient`` handle a missing remote path the way they expect.
+    """
+
+class SshSFTPPermissionError(SshSFTPError, PermissionError):
+    """
+        The server answered SSH_FX_PERMISSION_DENIED.  It is also a :class:`PermissionError`.
+    """
+
+# The largest SFTP message accepted from the server.  A read reply carries at most the requested length and a
+# directory reply is sized by the server, which keeps its messages near the 34000 bytes the draft requires every
+# implementation to support; OpenSSH refuses anything over 256 KiB.  Without a bound a corrupt or hostile length
+# field would make the client try to buffer up to 4 GiB.
+MAX_SFTP_MESSAGE_LENGTH = 256 * 1024
+
+# The amount of file data carried by one read or write request of get() / put().  Every SFTP server accepts
+# this size (it is the size paramiko and OpenSSH use).
+SFTP_TRANSFER_CHUNK_SIZE = 32768
+
 class SshSFTPClient:
     """
     SFTP Client implementation.
@@ -34,6 +60,9 @@ class SshSFTPClient:
         self.channel = channel
         self.request_id = 0
         self.lock = threading.Lock()
+        # The directory that relative paths are resolved against, set by chdir().  While it is None relative
+        # paths are sent as they are and the server resolves them against its default directory.
+        self._cwd = None
         self.channel.request_subsystem("sftp")
         self._init_sftp()
 
@@ -68,17 +97,29 @@ class SshSFTPClient:
         if pflags == 0:
             pflags = 1 # READ default
             
+        remote_path = self._adjust_cwd(filename)
+
         pkt = SshPacket()
         pkt.add_uint32(req_id)
-        pkt.add_string(filename)
+        pkt.add_string(remote_path)
         pkt.add_uint32(pflags)
         pkt.add_uint32(0) # Attrs (0)
         
         self._send_packet(sshconstants.SSH_FXP_OPEN, pkt.payload)
         msg_id, payload = self._recv_packet()
-        return self._parse_handle_response(msg_id, payload, req_id)
+        return self._parse_handle_response(msg_id, payload, req_id, path=remote_path)
 
-    def close(self, handle: bytes):
+    def close(self, handle: Optional[bytes] = None):
+        """
+            Closes a file or directory handle, or, when called without a handle, the SFTP session itself
+            (as ``paramiko.SFTPClient.close`` does), which closes the channel the session runs on.
+
+            :param handle: The handle returned by :meth:`open`, or ``None`` to end the SFTP session.
+        """
+        if handle is None:
+            self.channel.close()
+            return
+
         req_id = self._next_id()
         pkt = SshPacket()
         pkt.add_uint32(req_id)
@@ -123,18 +164,21 @@ class SshSFTPClient:
         msg_id, payload = self._recv_packet()
         self._parse_status_response(msg_id, payload, req_id)
 
-    def listdir(self, path: str) -> list:
+    def listdir(self, path: str = ".") -> list:
         """
-        List directory contents.
+        List directory contents.  The special entries "." and ".." are left out, as they are by
+        ``paramiko.SFTPClient.listdir`` and :func:`os.listdir`.
         """
+        remote_path = self._adjust_cwd(path)
+
         # Open directory
         req_id = self._next_id()
         pkt = SshPacket()
         pkt.add_uint32(req_id)
-        pkt.add_string(path)
+        pkt.add_string(remote_path)
         self._send_packet(sshconstants.SSH_FXP_OPENDIR, pkt.payload)
         msg_id, payload = self._recv_packet()
-        handle = self._parse_handle_response(msg_id, payload, req_id)
+        handle = self._parse_handle_response(msg_id, payload, req_id, path=remote_path)
         
         items = []
         try:
@@ -157,7 +201,8 @@ class SshSFTPClient:
                         filename = pkt.get_string().decode('utf-8')
                         pkt.get_string() # consume the 'longname' field; only the filename is listed
                         self._parse_attrs(pkt) # consume attrs
-                        items.append(filename)
+                        if filename != "." and filename != "..":
+                            items.append(filename)
                 elif msg_id == sshconstants.SSH_FXP_STATUS:
                      self._check_status(payload, req_id) # Will raise EOF or error
                      break
@@ -183,11 +228,154 @@ class SshSFTPClient:
         """
         return self._request_stat(path, sshconstants.SSH_FXP_LSTAT)
 
-    def _request_stat(self, path: str, msg_code: int) -> SshSFTPAttributes:
+    def chdir(self, path: Optional[str] = None):
+        """
+            Sets the directory that relative paths are resolved against by the other methods.  SFTP itself has
+            no working directory, so (as in ``paramiko.SFTPClient.chdir``) the directory is remembered by this
+            client and prepended to relative paths.
+
+            :param path: The new working directory, or ``None`` to go back to sending relative paths as they are.
+
+            :raises: FileNotFoundError if the path does not exist, NotADirectoryError if it is not a directory.
+        """
+        if path is None:
+            self._cwd = None
+            return
+
+        attrs = self.stat(path)
+        if attrs.st_mode is not None and not stat.S_ISDIR(attrs.st_mode):
+            raise NotADirectoryError(errno.ENOTDIR, os.strerror(errno.ENOTDIR), path)
+
+        self._cwd = self.normalize(path)
+        return
+
+    def getcwd(self) -> Optional[str]:
+        """
+            The working directory set by :meth:`chdir`.
+
+            :returns: The absolute path of the working directory, or ``None`` if none has been set.
+        """
+        rtnval = self._cwd
+        return rtnval
+
+    def normalize(self, path: str) -> str:
+        """
+            Asks the server for the absolute, canonical form of a path (SSH_FXP_REALPATH).
+
+            :param path: The path to resolve.  A relative path is resolved against the working directory set by
+                         :meth:`chdir`, or by the server against its default directory.
+
+            :returns: The absolute path.
+        """
+        remote_path = self._adjust_cwd(path)
+
         req_id = self._next_id()
         pkt = SshPacket()
         pkt.add_uint32(req_id)
-        pkt.add_string(path)
+        pkt.add_string(remote_path)
+        self._send_packet(sshconstants.SSH_FXP_REALPATH, pkt.payload)
+
+        msg_id, payload = self._recv_packet()
+        if msg_id == sshconstants.SSH_FXP_NAME:
+            pkt = SshPacket(payload=payload)
+            rid = pkt.get_uint32()
+            if rid != req_id:
+                raise SshSFTPError("Request ID mismatch")
+            count = pkt.get_uint32()
+            if count != 1:
+                raise SshSFTPError(f"SSH_FXP_REALPATH returned {count} names instead of 1")
+            rtnval = pkt.get_string().decode('utf-8')
+        elif msg_id == sshconstants.SSH_FXP_STATUS:
+            self._check_status(payload, req_id, path=remote_path)
+            raise SshSFTPError("SSH_FXP_REALPATH was answered with SSH_FX_OK instead of a name")
+        else:
+            raise SshSFTPError(f"Unexpected message {msg_id}")
+
+        return rtnval
+
+    def get(self, remotepath: str, localpath: str):
+        """
+            Copies a remote file to the local machine.
+
+            :param remotepath: The path of the remote file.
+            :param localpath: The path of the local file to write; an existing file is replaced.
+
+            :raises: FileNotFoundError / PermissionError if the remote file cannot be opened, OSError if the local
+                     file cannot be written, SshSFTPError for any other failure reported by the server.
+        """
+        handle = self.open(remotepath, sshconstants.SSH_FXF_READ)
+        try:
+            with open(localpath, "wb") as local_file:
+                offset = 0
+                while True:
+                    try:
+                        data = self.read(handle, offset, SFTP_TRANSFER_CHUNK_SIZE)
+                    except EOFError:
+                        # SSH_FX_EOF from READ marks the end of the file; it is the normal loop exit.
+                        break
+
+                    if len(data) == 0:
+                        # A server must not answer with empty data; treat it as the end of the file rather
+                        # than asking for the same offset forever.
+                        break
+
+                    local_file.write(data)
+                    offset += len(data)
+        finally:
+            self.close(handle)
+        return
+
+    def put(self, localpath: str, remotepath: str):
+        """
+            Copies a local file to the remote machine.
+
+            :param localpath: The path of the local file.
+            :param remotepath: The path of the remote file to write; an existing file is replaced.
+
+            :raises: OSError if the local file cannot be read, FileNotFoundError / PermissionError if the remote
+                     file cannot be created, SshSFTPError for any other failure reported by the server.
+        """
+        with open(localpath, "rb") as local_file:
+            pflags = sshconstants.SSH_FXF_WRITE | sshconstants.SSH_FXF_CREAT | sshconstants.SSH_FXF_TRUNC
+            handle = self.open(remotepath, pflags)
+            try:
+                offset = 0
+                while True:
+                    data = local_file.read(SFTP_TRANSFER_CHUNK_SIZE)
+                    if len(data) == 0:
+                        break
+
+                    self.write(handle, offset, data)
+                    offset += len(data)
+            finally:
+                self.close(handle)
+        return
+
+    def _adjust_cwd(self, path: str) -> str:
+        """
+            Resolves a path against the working directory set by :meth:`chdir`.
+
+            :param path: The path the caller passed.
+
+            :returns: The path to send to the server: unchanged if it is absolute or no working directory is set.
+        """
+        rtnval = path
+        if self._cwd is not None and not path.startswith("/"):
+            if path == ".":
+                rtnval = self._cwd
+            elif self._cwd.endswith("/"):
+                rtnval = self._cwd + path
+            else:
+                rtnval = self._cwd + "/" + path
+        return rtnval
+
+    def _request_stat(self, path: str, msg_code: int) -> SshSFTPAttributes:
+        remote_path = self._adjust_cwd(path)
+
+        req_id = self._next_id()
+        pkt = SshPacket()
+        pkt.add_uint32(req_id)
+        pkt.add_string(remote_path)
         self._send_packet(msg_code, pkt.payload)
         
         msg_id, payload = self._recv_packet()
@@ -198,7 +386,7 @@ class SshSFTPClient:
                 raise SshSFTPError("Request ID mismatch")
             return self._parse_attrs(pkt)
         elif msg_id == sshconstants.SSH_FXP_STATUS:
-            self._check_status(payload, req_id)
+            self._check_status(payload, req_id, path=remote_path)
             # Should raise error
             return None
         else:
@@ -249,6 +437,13 @@ class SshSFTPClient:
         # Read length
         data = self._read_exactly(4)
         length = struct.unpack('>I', data)[0]
+
+        # The length comes from the server: bound it before reading or buffering that much.  A message holds
+        # at least its type byte.
+        if length < 1 or length > MAX_SFTP_MESSAGE_LENGTH:
+            raise SshSFTPError(
+                f"The SFTP server sent a message with an invalid length of {length} bytes "
+                f"(allowed: 1 to {MAX_SFTP_MESSAGE_LENGTH}).")
         
         # Read type + payload
         data = self._read_exactly(length)
@@ -265,7 +460,7 @@ class SshSFTPClient:
             data += chunk
         return data
 
-    def _parse_handle_response(self, msg_id, payload, req_id):
+    def _parse_handle_response(self, msg_id, payload, req_id, path=None):
         if msg_id == sshconstants.SSH_FXP_HANDLE:
             pkt = SshPacket(payload=payload)
             rid = pkt.get_uint32()
@@ -273,7 +468,7 @@ class SshSFTPClient:
                 raise SshSFTPError("Request ID mismatch")
             return pkt.get_string()
         elif msg_id == sshconstants.SSH_FXP_STATUS:
-            self._check_status(payload, req_id)
+            self._check_status(payload, req_id, path=path)
             # A non-OK status raises above; an OK status carries no handle.
             return None
         else:
@@ -285,7 +480,7 @@ class SshSFTPClient:
         else:
              raise SshSFTPError(f"Unexpected message {msg_id}")
 
-    def _check_status(self, payload, req_id):
+    def _check_status(self, payload, req_id, path=None):
         pkt = SshPacket(payload=payload)
         rid = pkt.get_uint32()
         status_code = pkt.get_uint32()
@@ -294,4 +489,23 @@ class SshSFTPClient:
         if status_code != sshconstants.SSH_FX_OK:
             if status_code == sshconstants.SSH_FX_EOF:
                 raise EOFError("SFTP EOF")
-            raise SshSFTPError(f"SFTP Error Code: {status_code}")
+
+            # SFTP version 3 follows the code with an error message and a language tag.
+            message = ""
+            if len(pkt.remaining) >= 4:
+                message = pkt.get_string().decode('utf-8', errors='replace')
+
+            # The two codes that callers written against paramiko handle as OSError subclasses.
+            if status_code == sshconstants.SSH_FX_NO_SUCH_FILE:
+                if len(message) == 0:
+                    message = os.strerror(errno.ENOENT)
+                raise SshSFTPFileNotFoundError(errno.ENOENT, message, path)
+            if status_code == sshconstants.SSH_FX_PERMISSION_DENIED:
+                if len(message) == 0:
+                    message = os.strerror(errno.EACCES)
+                raise SshSFTPPermissionError(errno.EACCES, message, path)
+
+            err_msg = f"SFTP Error Code: {status_code}"
+            if len(message) > 0:
+                err_msg = f"SFTP Error Code: {status_code} ({message})"
+            raise SshSFTPError(err_msg)

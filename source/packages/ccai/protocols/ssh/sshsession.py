@@ -31,7 +31,8 @@ from ccai.protocols.ssh.sshconst import (
     SshJumpParams,
     DEFAULT_SSH_TIMEOUT,
     DEFAULT_SSH_RETRY_INTERVAL,
-    INTERACTIVE_PROMPT
+    INTERACTIVE_PROMPT,
+    INTERACTIVE_PROMPT_BYTES
 )
 from ccai.protocols.ssh.sshhelpers import (
     ssh_execute_command,
@@ -50,7 +51,9 @@ class SshSession(SshBase):
     """
     def __init__(self, host: str, primary_credential: SshCredential, users: Optional[Dict[str, SshCredential]] = None, port:int=22, jump: Union[str, SshJumpParams, None] = None,
                  pty_params: Optional[dict] = None, session_user=None, interactive=False, basis_session: Optional["SshSession"]=None,
-                 called_id: Optional[str]=None, look_for_keys: bool = False, primitive: Optional[bool] = None, aspects: AspectsCmd=DEFAULT_CMD_ASPECTS):
+                 called_id: Optional[str]=None, look_for_keys: bool = False, primitive: Optional[bool] = None,
+                 verify_host_keys: bool = True, known_hosts_path: Optional[str] = None,
+                 allow_legacy_algorithms: bool = False, aspects: AspectsCmd=DEFAULT_CMD_ASPECTS):
         """
             Create a new :class:`SshSession` instance.
 
@@ -66,10 +69,19 @@ class SshSession(SshBase):
             :param called_id: Friendly identifier used in logs.
             :param look_for_keys: Search for SSH keys in default locations.
             :param primitive: Override primitive mode for this session. If None, uses credential's primitive setting.
+            :param verify_host_keys: If ``True`` (default) unknown host keys are rejected; pass ``False``
+                                     to auto-accept them for ephemeral lab devices (no MITM protection).
+            :param known_hosts_path: Optional known_hosts file loaded in addition to the user's one.
+            :param allow_legacy_algorithms: If ``False`` (default) the legacy SHA-1 based SSH algorithms
+                                            (diffie-hellman-group14-sha1, "ssh-rsa" signatures, hmac-sha1)
+                                            are not offered; pass ``True`` only for an old server that
+                                            supports nothing else.
             :param aspects: Default command aspects for operations.
         """
         SshBase.__init__(self, host, primary_credential, users=users, port=port, jump=jump,
-                         pty_params=pty_params, called_id=called_id, look_for_keys=look_for_keys, aspects=aspects)
+                         pty_params=pty_params, called_id=called_id, look_for_keys=look_for_keys,
+                         verify_host_keys=verify_host_keys, known_hosts_path=known_hosts_path,
+                         allow_legacy_algorithms=allow_legacy_algorithms, aspects=aspects)
 
         self._session_user = session_user
         self._interactive = interactive
@@ -117,12 +129,22 @@ class SshSession(SshBase):
                             logger.error("Interactive shell initialization timeout after %s seconds", inactivity_timeout)
                             break
                             
+                        # recv() returns no data both when nothing arrived within the read timeout and at
+                        # the end of the stream.
                         out = channel.recv(1028, timeout=self._read_timeout)
-                        if not out:
-                            if not channel.closed:
-                                # Timeout means we are likely at the prompt
-                                prompt_received = True
-                            break
+                        if len(out) == 0:
+                            if channel.closed is True or channel.eof_received is True:
+                                raise UnExpectedSessionClosureError("The interactive shell closed its channel during initialization.")
+
+                            if len(leader) == 0:
+                                # Nothing at all was received; we are likely at the command prompt
+                                # and there is nothing to read.
+                                prompt_received = True  # Assume we're at the prompt
+                                break
+
+                            # The shell has started answering but the new prompt has not arrived
+                            # yet; keep waiting until the inactivity timeout.
+                            continue
 
                         leader += out
                         
@@ -131,8 +153,10 @@ class SshSession(SshBase):
                             # Keep only the last portion of the data
                             leader = leader[-max_leader_size//2:]
                             
-                        # Check if we've received the prompt we're looking for
-                        if INTERACTIVE_PROMPT.encode('utf-8') in leader:
+                        # Check if we've received the prompt we're looking for.  The tty echo of our
+                        # 'export PS1=...' line contains the prompt text too; only a prompt that is
+                        # not part of that echo means the shell is ready for the first command.
+                        if self._contains_interactive_prompt(leader):
                             prompt_received = True
                             break
                             
@@ -320,11 +344,15 @@ class SshSession(SshBase):
             bs: SshSession = basis_session
             session = SshSession(bs._host, session_credential, users=bs._users, port=bs._port,
                                  jump=bs._jump, pty_params=pty_params, interactive=interactive,
-                                 basis_session=bs, look_for_keys=bs._look_for_keys, primitive=primitive, aspects=aspects)
+                                 basis_session=bs, look_for_keys=bs._look_for_keys, primitive=primitive,
+                                 verify_host_keys=bs._verify_host_keys, known_hosts_path=bs._known_hosts_path,
+                                 allow_legacy_algorithms=bs._allow_legacy_algorithms, aspects=aspects)
         else:
             session = SshSession(self._host, session_credential, users=self._users, port=self._port,
                                  jump=self._jump, pty_params=pty_params, interactive=interactive,
-                                 look_for_keys=self._look_for_keys, primitive=primitive, aspects=aspects)
+                                 look_for_keys=self._look_for_keys, primitive=primitive,
+                                 verify_host_keys=self._verify_host_keys, known_hosts_path=self._known_hosts_path,
+                                 allow_legacy_algorithms=self._allow_legacy_algorithms, aspects=aspects)
         return session
 
     def reboot(self, aspects: Optional[AspectsCmd] = None):
@@ -413,6 +441,31 @@ class SshSession(SshBase):
             # Create new client with specified session_user or default credentials
             ssh_client = super()._create_client(session_user=session_user)
         return ssh_client
+
+    @staticmethod
+    def _contains_interactive_prompt(leader: bytes) -> bool:
+        """
+            Checks whether the shell output received during initialization contains the interactive
+            prompt printed by the shell, as opposed to the tty echo of the 'export PS1=' command.
+
+            :param leader: The output received from the shell so far.
+
+            :returns: ``True`` if the shell has printed the interactive prompt.
+        """
+        found = False
+
+        echo_prefix = b"PS1="
+        search_from = 0
+        while True:
+            index = leader.find(INTERACTIVE_PROMPT_BYTES, search_from)
+            if index < 0:
+                break
+            if leader[max(0, index - len(echo_prefix)):index] != echo_prefix:
+                found = True
+                break
+            search_from = index + 1
+
+        return found
 
     def _ssh_execute_command(self, ssh_runner, command: str, pty_params=None, inactivity_timeout: float=DEFAULT_SSH_TIMEOUT, inactivity_interval: float=DEFAULT_SSH_RETRY_INTERVAL, chunk_size: int=1024) -> Tuple[int, str, str]:
         """

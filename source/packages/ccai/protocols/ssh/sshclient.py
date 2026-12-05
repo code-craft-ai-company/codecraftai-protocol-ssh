@@ -1,20 +1,40 @@
 """
 SSH Client Implementation
 """
+import os
 import socket
 import logging
+
+from ccai.errors.exceptions import NotSupportedError
+
 from ccai.protocols.ssh.sshtransport import SshTransport
 from ccai.protocols.ssh.sshconnection import SshConnection
 from ccai.protocols.ssh.sshsftp import SshSFTPClient
-from ccai.protocols.ssh.sshauth import SshAuthAgent
+from ccai.protocols.ssh.sshauth import SshAuthAgent, SshAuthError
+from ccai.protocols.ssh.sshhostkeys import (
+    SshHostKeyError,
+    SshHostKeys,
+    HOST_KEY_CHANGED,
+    HOST_KEY_MATCH,
+    HOST_KEY_REVOKED,
+    default_known_hosts_path,
+    format_known_hosts_name,
+    read_key_type
+)
+from ccai.protocols.ssh.sshkeys import load_private_key_file
 
 logger = logging.getLogger(__name__)
+
+# The private key files that are tried, in order, when 'look_for_keys' is set and nothing else authenticated.
+# Only the key types this client implements are listed.
+DISCOVERABLE_KEY_FILENAMES = ("id_ed25519", "id_rsa")
 
 
 class AutoAddPolicy:
     """
     Host-key policy that trusts and records any host key not already known.
     Convenient for first-use / test environments; not for untrusted networks.
+    A key that DIFFERS from the one already recorded for a host is still rejected.
     """
     auto_add = True
 
@@ -35,65 +55,224 @@ class SshClient:
         self.transport = None
         self.connection = None
         self._policy = None  # Missing host key policy
-        self._host_keys = {}  # hostname -> set of trusted host-key blobs
+        self._host_keys = SshHostKeys()  # the trusted host keys: known_hosts files plus keys added while running
+        # The names the host of the current connection may be recorded under in the trusted host keys.
+        self._host_key_names = []
 
     def set_missing_host_key_policy(self, policy):
         self._policy = policy
         return
 
     def load_system_host_keys(self, filename=None):
-        # Loading persisted known_hosts is not yet implemented; trust is
-        # governed by the configured missing-host-key policy and any keys
-        # added via add_host_key.
+        """
+            Loads trusted host keys from a known_hosts file.
+
+            :param filename: The file to load.  When ``None`` the user's ``~/.ssh/known_hosts`` is loaded if it
+                             exists; a user without that file simply has no known hosts yet.
+
+            :raises: OSError if an explicitly named file cannot be read.
+        """
+        if filename is None:
+            default_path = default_known_hosts_path()
+            if os.path.isfile(default_path):
+                self._host_keys.load(default_path)
+        else:
+            self._host_keys.load(filename)
+        return
+
+    def load_host_keys(self, filename):
+        """
+            Loads trusted host keys from a known_hosts file, in addition to those already loaded.
+
+            :param filename: The file to load.
+
+            :raises: OSError if the file cannot be read.
+        """
+        self._host_keys.load(filename)
+        return
+
+    def save_host_keys(self, filename):
+        """
+            Writes the trusted host keys, including keys that were added by :class:`AutoAddPolicy`, to a
+            known_hosts file.  Nothing is ever written unless this method is called.
+
+            :param filename: The file to write; it is replaced.
+
+            :raises: OSError if the file cannot be written.
+        """
+        self._host_keys.save(filename)
+        return
+
+    def get_host_keys(self) -> SshHostKeys:
+        """
+            The trusted host keys of this client.
+
+            :returns: The :class:`SshHostKeys` store, which can be shared with other clients.
+        """
+        rtnval = self._host_keys
+        return rtnval
+
+    def set_host_keys(self, host_keys: SshHostKeys):
+        """
+            Makes this client use an existing store of trusted host keys, so several clients (for example the
+            ones an agent creates for each command) share what was loaded and what was learned.
+
+            :param host_keys: The :class:`SshHostKeys` store to use.
+        """
+        self._host_keys = host_keys
         return
 
     def add_host_key(self, hostname, key_blob):
         """
         Record a trusted host-key blob for a host.
         """
-        known = self._host_keys.get(hostname)
-        if known is None:
-            known = set()
-            self._host_keys[hostname] = known
-        known.add(bytes(key_blob))
+        blob = bytes(key_blob)
+        self._host_keys.add(hostname, read_key_type(blob), blob)
         return
 
     def _verify_host_key(self, hostname, key_type, key_blob):
         """
         Host-key trust verifier handed to the transport. Returns True only if
         the key is already trusted for the host, or the policy auto-adds it.
+        A key that is unknown under a rejecting policy, that differs from the
+        key recorded for the host, or that has been revoked raises SshHostKeyError.
         """
         blob = bytes(key_blob)
-        known = self._host_keys.get(hostname)
-        if known is not None and blob in known:
+
+        names = list(self._host_key_names)
+        if len(names) == 0:
+            names = [hostname]
+
+        result = self._host_keys.check(names, key_type, blob)
+        if result == HOST_KEY_MATCH:
             rtnval = True
             return rtnval
 
+        known_hosts_files = self._host_keys.filenames
+
+        if result == HOST_KEY_CHANGED:
+            logger.error("Rejecting CHANGED host key for %s (%s)", hostname, key_type)
+            err_msg_lines = [
+                "The {} host key of SSH server '{}' is DIFFERENT from the key recorded for it.".format(
+                    key_type, hostname),
+                "LOOKED UP AS: {}".format(", ".join(names)),
+                "KNOWN HOSTS FILES: {}".format(", ".join(known_hosts_files)),
+                "",
+                "Either the server was reinstalled (remove its old entry, for example with 'ssh-keygen -R <host>'),",
+                "or something between this machine and the server is intercepting the connection.",
+            ]
+            err_msg = os.linesep.join(err_msg_lines)
+            raise SshHostKeyError(err_msg)
+
+        if result == HOST_KEY_REVOKED:
+            logger.error("Rejecting REVOKED host key for %s (%s)", hostname, key_type)
+            err_msg_lines = [
+                "The {} host key of SSH server '{}' is marked '@revoked' in a known_hosts file.".format(
+                    key_type, hostname),
+                "LOOKED UP AS: {}".format(", ".join(names)),
+                "KNOWN HOSTS FILES: {}".format(", ".join(known_hosts_files)),
+            ]
+            err_msg = os.linesep.join(err_msg_lines)
+            raise SshHostKeyError(err_msg)
+
         auto_add = getattr(self._policy, "auto_add", False)
         if auto_add is True:
-            self.add_host_key(hostname, blob)
+            self._host_keys.add(names[0], key_type, blob)
             logger.warning("Auto-added untrusted host key for %s (%s)", hostname, key_type)
             rtnval = True
             return rtnval
 
         logger.error("Rejecting unknown host key for %s (%s)", hostname, key_type)
-        rtnval = False
-        return rtnval
+        err_msg_lines = [
+            "The {} host key of SSH server '{}' is not known, and unknown host keys are rejected.".format(
+                key_type, hostname),
+            "LOOKED UP AS: {}".format(", ".join(names)),
+            "KNOWN HOSTS FILES: {}".format(", ".join(known_hosts_files)),
+            "",
+            "Add the server's key to a known_hosts file (for example with 'ssh-keyscan'), or, for lab devices",
+            "whose keys change, turn host key verification off explicitly.",
+        ]
+        err_msg = os.linesep.join(err_msg_lines)
+        raise SshHostKeyError(err_msg)
 
     def connect(self, hostname, port=22, username=None, password=None, pkey=None,
                 key_filename=None, timeout=None, allow_agent=True, look_for_keys=True,
                 compress=False, sock=None, gss_auth=False, gss_kex=False,
                 gss_deleg_creds=False, gss_host=None, banner_timeout=None,
-                auth_timeout=None, channel_timeout=None, disabled_algorithms=None):
+                auth_timeout=None, channel_timeout=None, disabled_algorithms=None,
+                passphrase=None, host_key_aliases=None, allow_legacy_algorithms=False):
+        """
+            Connects to an SSH server and authenticates.
+
+            Authentication is attempted in this order until one method succeeds: the private key ``pkey``, the
+            private key files named by ``key_filename``, the ``password``, and, when ``look_for_keys`` is set,
+            the user's ``~/.ssh/id_ed25519`` and ``~/.ssh/id_rsa``.  When none of these is given the 'none'
+            method is tried.  Authentication through an ssh-agent, GSS-API and compression are not implemented.
+
+            :param hostname: The host to connect to; also the name the server's host key is looked up under.
+            :param port: The port of the SSH service.
+            :param username: The user to authenticate as.
+            :param password: The password of the user.  It is also tried as the passphrase of an encrypted
+                             private key file when no ``passphrase`` is given.
+            :param pkey: A private key, an :class:`SshRSAKey` or :class:`SshEd25519Key`.
+            :param key_filename: The path, or a list of paths, of private key files (OpenSSH or PEM format).
+            :param timeout: The timeout in seconds for establishing the TCP connection.
+            :param allow_agent: Accepted for compatibility with paramiko; ssh-agent is not implemented.
+            :param look_for_keys: If True, try the user's default private key files as a last resort.
+            :param compress: Accepted for compatibility with paramiko; compression is not implemented.
+            :param sock: An already connected socket (or socket-like object) to use instead of connecting.
+            :param gss_auth: GSS-API authentication is not implemented; True raises NotSupportedError.
+            :param gss_kex: GSS-API key exchange is not implemented; True raises NotSupportedError.
+            :param gss_deleg_creds: Not used.
+            :param gss_host: Not used.
+            :param banner_timeout: Not used.
+            :param auth_timeout: The seconds to wait for the key exchange and for each authentication answer.
+            :param channel_timeout: The seconds to wait for the server to confirm a channel.
+            :param disabled_algorithms: A dictionary of algorithm names that must not be used, by category:
+                                        'kex', 'keys' (host key algorithms), 'ciphers', 'macs' and 'pubkeys'
+                                        (signature algorithms for public key authentication).
+            :param passphrase: The passphrase of the private key files named by ``key_filename``.
+            :param host_key_aliases: Other names the host may be recorded under in known_hosts, for example
+                                     the configured host name when ``hostname`` is its resolved address.
+            :param allow_legacy_algorithms: If ``False`` (default) the legacy SHA-1 based algorithms
+                                            (diffie-hellman-group14-sha1, "ssh-rsa" host key and user key
+                                            signatures, hmac-sha1) are not offered, and a server that supports
+                                            nothing else is refused with a ProtocolError.  Pass ``True`` to offer
+                                            them, after every SHA-2 algorithm, for an old server that cannot be
+                                            upgraded.  ``disabled_algorithms`` still applies on top.
+
+            :raises: SshHostKeyError, SshAuthError, ConnectionError, TimeoutError, NotSupportedError
+        """
+        if gss_auth is True or gss_kex is True:
+            err_msg = "GSS-API authentication and key exchange ('gss_auth', 'gss_kex') are not implemented by SshClient."
+            raise NotSupportedError(err_msg)
 
         # 1. Create Socket if not provided
         if sock is None:
             sock = socket.create_connection((hostname, port), timeout=timeout)
+            if timeout is not None:
+                # 'timeout' bounds establishing the connection only.  Left on the socket it would end the
+                # session the first time the server sent nothing for that long.
+                sock.settimeout(None)
+
+        # The names this host may be recorded under in the trusted host keys.
+        host_key_names = [format_known_hosts_name(hostname, port)]
+        if host_key_aliases is not None:
+            for alias in host_key_aliases:
+                alias_name = format_known_hosts_name(alias, port)
+                if alias_name not in host_key_names:
+                    host_key_names.append(alias_name)
+        self._host_key_names = host_key_names
 
         # 2. Start Transport and wire host-key trust before the handshake runs.
         self.transport = SshTransport(sock)
         self.transport.hostname = hostname
         self.transport.host_key_verifier = self._verify_host_key
+        self.transport.set_allow_legacy_algorithms(allow_legacy_algorithms)
+        if disabled_algorithms is not None:
+            self.transport.set_disabled_algorithms(disabled_algorithms)
+        # Ask the server for a host key of a type that is already recorded for it, if any.
+        self.transport.preferred_host_key_types = self._host_keys.key_types(host_key_names)
         self.transport.connect()  # sends version + starts KEX
 
         # 3. Wait for key exchange to complete (both directions encrypted) before
@@ -114,14 +293,16 @@ class SshClient:
         # 4. Authenticate. Register the auth agent so the transport delivers
         # SERVICE_ACCEPT / USERAUTH_* responses to it.
         auth_agent = SshAuthAgent(self.transport)
+        if auth_timeout is not None:
+            auth_agent.timeout = auth_timeout
+        auth_agent.allow_legacy_algorithms = allow_legacy_algorithms
+        if disabled_algorithms is not None and disabled_algorithms.get("pubkeys") is not None:
+            auth_agent.disabled_pubkey_algorithms = tuple(disabled_algorithms.get("pubkeys"))
         self.transport.register_handler(auth_agent.dispatch_message)
 
         try:
-            if password:
-                auth_agent.authenticate_password(username, password)
-            else:
-                # 'none' probes for the list of allowed methods.
-                auth_agent.authenticate_none(username)
+            self._authenticate(auth_agent, hostname, username, password, pkey, key_filename, passphrase,
+                               allow_agent, look_for_keys)
         except Exception as e:
             self.close()
             raise e
@@ -132,7 +313,154 @@ class SshClient:
             # As in paramiko, 'channel_timeout' bounds how long a channel open waits for the peer to confirm it.
             self.connection.channel_timeout = channel_timeout
         self.transport.register_handler(self.connection.dispatch_message)
+        # When the transport goes away, for whatever reason, the channels' readers must be woken.
+        self.transport.register_close_handler(self.connection.handle_transport_closed)
         return
+
+    def _authenticate(self, auth_agent, hostname, username, password, pkey, key_filename, passphrase,
+                      allow_agent, look_for_keys):
+        """
+            Tries the authentication methods the caller supplied until one succeeds.
+
+            :param auth_agent: The :class:`SshAuthAgent` of the connection.
+            :param hostname: The host, for the error message.
+            :param username: The user to authenticate as.
+            :param password: The password, or ``None``.
+            :param pkey: A private key object, or ``None``.
+            :param key_filename: A private key file path, a list of them, or ``None``.
+            :param passphrase: The passphrase of the private key files, or ``None``.
+            :param allow_agent: The caller's 'allow_agent', only used to explain a failure.
+            :param look_for_keys: If True, the user's default private key files are tried last.
+
+            :raises: SshAuthError when no method succeeded; errors loading an explicitly named key file
+                     (OSError, ValueError, TypeError) are raised as they are.
+        """
+        # What was tried and how it failed, for the error message.
+        attempts = []
+
+        # 1. The keys the caller named explicitly.
+        explicit_keys = []
+        if pkey is not None:
+            explicit_keys.append(("pkey", pkey))
+
+        key_filenames = []
+        if key_filename is not None:
+            if isinstance(key_filename, str):
+                key_filenames = [key_filename]
+            else:
+                key_filenames = list(key_filename)
+
+        for filename in key_filenames:
+            file_key = self._load_key_file(filename, passphrase, password)
+            explicit_keys.append((filename, file_key))
+
+        for source, key in explicit_keys:
+            try:
+                auth_agent.authenticate_publickey(username, key)
+                return
+            except SshAuthError as auth_err:
+                # The server refused this key; the remaining methods may still succeed.
+                attempts.append("publickey ({}, {}): {}".format(source, key.get_name(), auth_err))
+
+        # 2. The password.
+        if password:
+            try:
+                auth_agent.authenticate_password(username, password)
+                return
+            except SshAuthError as auth_err:
+                # The server refused the password; discovered keys may still succeed.
+                attempts.append("password: {}".format(auth_err))
+
+        # 3. The user's default key files.
+        if look_for_keys is True:
+            for source, key in self._discover_keys(passphrase):
+                try:
+                    auth_agent.authenticate_publickey(username, key)
+                    return
+                except SshAuthError as auth_err:
+                    # The server refused this key; the next one may still succeed.
+                    attempts.append("publickey ({}, {}): {}".format(source, key.get_name(), auth_err))
+
+        # 4. Nothing to offer: the 'none' method succeeds on servers that require no authentication, and
+        # otherwise reports the methods the server allows.
+        if len(attempts) == 0:
+            try:
+                auth_agent.authenticate_none(username)
+                return
+            except SshAuthError as auth_err:
+                # Reported below together with what the caller could have supplied.
+                attempts.append("none: {}".format(auth_err))
+
+        err_msg_lines = [
+            "SSH authentication failed for user '{}' on '{}'.".format(username, hostname),
+            "ATTEMPTS:"
+        ]
+        for attempt in attempts:
+            err_msg_lines.append("    {}".format(attempt))
+        if allow_agent:
+            err_msg_lines.append("")
+            err_msg_lines.append(
+                "NOTE: authentication through an ssh-agent is not implemented by this client ('allow_agent' has no")
+            err_msg_lines.append(
+                "effect); supply a password, a private key ('pkey' / 'key_filename') or use 'look_for_keys'.")
+        err_msg = os.linesep.join(err_msg_lines)
+        raise SshAuthError(err_msg)
+
+    def _load_key_file(self, filename, passphrase, password):
+        """
+            Loads a private key file the caller named.  An encrypted file is opened with ``passphrase``, or,
+            as in paramiko, with ``password`` when no passphrase was given.
+
+            :param filename: The path of the private key file ('~' is expanded).
+            :param passphrase: The passphrase of the key file, or ``None``.
+            :param password: The account password, or ``None``.
+
+            :returns: An :class:`SshRSAKey` or :class:`SshEd25519Key`.
+            :raises: OSError, ValueError, TypeError as raised by the key loader.
+        """
+        key_path = os.path.expanduser(filename)
+
+        key_password = passphrase
+        if key_password is None:
+            key_password = password
+
+        if key_password is None:
+            rtnval = load_private_key_file(key_path, None)
+        else:
+            try:
+                # The loader refuses a passphrase for a key that is not encrypted, so try without one first.
+                rtnval = load_private_key_file(key_path, None)
+            except TypeError:
+                # The key is encrypted: the loader asks for the passphrase with a TypeError.
+                rtnval = load_private_key_file(key_path, key_password)
+
+        return rtnval
+
+    def _discover_keys(self, passphrase) -> list:
+        """
+            Loads the user's default private keys (``~/.ssh/id_ed25519``, ``~/.ssh/id_rsa``) that exist and can
+            be read.  These files were not named by the caller, so one that cannot be used (encrypted without a
+            matching passphrase, or of an unsupported type) is skipped and logged instead of failing the
+            connection.
+
+            :param passphrase: The passphrase to try on encrypted key files, or ``None``.
+
+            :returns: A list of ``(path, key)`` tuples.
+        """
+        rtnval = []
+
+        ssh_dir = os.path.join(os.path.expanduser("~"), ".ssh")
+        for key_name in DISCOVERABLE_KEY_FILENAMES:
+            key_path = os.path.join(ssh_dir, key_name)
+            if os.path.isfile(key_path):
+                try:
+                    key = self._load_key_file(key_path, passphrase, None)
+                    rtnval.append((key_path, key))
+                except (OSError, ValueError, TypeError) as load_err:
+                    # A default key file that cannot be used is not an error of this connection attempt.
+                    logger.debug("Skipping private key file %s: %s", key_path, load_err)
+
+        return rtnval
 
     def get_transport(self):
         return self.transport

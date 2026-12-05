@@ -24,7 +24,7 @@ import time
 from datetime import datetime, timedelta
 from io import StringIO
 
-from ccai.protocols.ssh.sshclient import SshClient
+from ccai.protocols.ssh.sshclient import SshClient, AutoAddPolicy, RejectPolicy
 from ccai.protocols.ssh.sshkeys import SshRSAKey, SshEd25519Key
 from ccai.protocols.ssh.sshconnection import SshChannel
 
@@ -46,12 +46,14 @@ from ccai.protocols.ssh.sshconst import (
     TEMPLATE_COMMAND_SUCCESS
 )
 from ccai.protocols.ssh.sshhelpers import (
+    DEFAULT_OUTPUT_DECODE_ERRORS,
     primitive_directory_exists,
     primitive_file_exists,
     primitive_file_pull,
     primitive_file_push,
     primitive_list_directory,
     primitive_list_tree,
+    redecode_output,
     sftp_list_directory,
     sftp_list_tree,
     ssh_execute_command
@@ -68,7 +70,8 @@ class SshBase(ISystemContext):
     def __init__(self, host: str, primary_credential: SshCredential, users: Optional[Dict[str, SshCredential]] = None,
                  port: int = 22, jump: Union[str, SshJumpParams, None] = None, pty_params: Optional[dict] = None,
                  called_id: Optional[str]=None, look_for_keys: bool = False,
-                 aspects: AspectsCmd = DEFAULT_CMD_ASPECTS):
+                 verify_host_keys: bool = True, known_hosts_path: Optional[str] = None,
+                 allow_legacy_algorithms: bool = False, aspects: AspectsCmd = DEFAULT_CMD_ASPECTS):
         """
             Initialize the base SSH helper class.
 
@@ -76,12 +79,40 @@ class SshBase(ISystemContext):
             :param primary_credential: Primary credential for authentication.
             :param users: Optional dictionary of additional users.
             :param port: SSH port number.
-            :param jump: Optional jump host specification.
+            :param jump: Jump hosts are not supported by this SSH client; anything other than ``None``
+                         raises a :class:`ConfigurationError`.
             :param pty_params: Optional PTY parameters for interactive sessions.
             :param called_id: Identifier used in logs.
             :param look_for_keys: If ``True`` search for SSH keys automatically.
+            :param verify_host_keys: If ``True`` (default) the user's known_hosts file (and
+                                     ``known_hosts_path`` when given) is loaded and an unknown
+                                     host key is REJECTED (RejectPolicy). Pass ``False`` to
+                                     auto-accept unknown host keys (AutoAddPolicy) for ephemeral
+                                     lab devices; that does not protect against MITM.
+            :param known_hosts_path: Optional known_hosts file to load in addition to the user's
+                                     known_hosts when ``verify_host_keys`` is ``True``.
+            :param allow_legacy_algorithms: If ``False`` (default) the legacy SHA-1 based SSH algorithms
+                                            (diffie-hellman-group14-sha1, "ssh-rsa" host key and user key
+                                            signatures, hmac-sha1) are not offered, and a server that
+                                            supports nothing else is refused with a ProtocolError.  Pass
+                                            ``True`` to offer them, after every SHA-2 algorithm, for an old
+                                            server that cannot be upgraded.
             :param aspects: Default command aspects for operations.
         """
+        if jump is not None:
+            # Connecting straight to the target while a jump host is configured would silently take a
+            # different network path than the one asked for (and usually fail to reach the target).
+            errmsg_lines = [
+                "A jump host was configured for host '{}', but jump hosts are not supported by the".format(host),
+                "'ccai.protocols.ssh' client.",
+                "JUMP: {!r}".format(jump),
+                "",
+                "Use the paramiko based 'ccai.interop.protocols.ssh.sshagent.SshAgent', which supports jump",
+                "hosts, or connect without a jump host."
+            ]
+            errmsg = os.linesep.join(errmsg_lines)
+            raise ConfigurationError(errmsg) from None
+
         self._host = host
 
         self._primary_credential = primary_credential
@@ -114,6 +145,14 @@ class SshBase(ISystemContext):
             self._target_tag = "[{}]".format(called_id)
         
         self._look_for_keys = look_for_keys
+        self._verify_host_keys = verify_host_keys
+        self._known_hosts_path = None
+        if known_hosts_path is not None:
+            self._known_hosts_path = os.path.expanduser(os.path.expandvars(known_hosts_path))
+            if not os.path.isfile(self._known_hosts_path):
+                errmsg = "The known_hosts file '{}' passed as 'known_hosts_path' does not exist.".format(known_hosts_path)
+                raise ConfigurationError(errmsg) from None
+        self._allow_legacy_algorithms = allow_legacy_algorithms
         self._aspects = aspects
 
         self._ipaddr = socket.gethostbyname(self._host)
@@ -124,6 +163,13 @@ class SshBase(ISystemContext):
         if self._password is None and self._keyfile is None and self._keyraw is None and self._allow_agent is not True:
             raise ConfigurationError("SshAgent requires either a 'password', an identity 'keyfile', 'keyraw' or allow_agent=True be specified.") from None
         return
+
+    @property
+    def allow_legacy_algorithms(self) -> bool:
+        """
+            A value indicating if the legacy SHA-1 based SSH algorithms are offered (``True``) or not (``False``).
+        """
+        return self._allow_legacy_algorithms
 
     @property
     def aspects(self) -> AspectsCmd:
@@ -153,6 +199,13 @@ class SshBase(ISystemContext):
         """
         return self._jump
     
+    @property
+    def known_hosts_path(self) -> Optional[str]:
+        """
+            The additional known_hosts file loaded when host keys are verified.
+        """
+        return self._known_hosts_path
+
     @property
     def look_for_keys(self):
         """
@@ -187,6 +240,13 @@ class SshBase(ISystemContext):
             A dictionary of roles and user credentials that can be used for interaction with the remote SSH server.
         """
         return self._users
+
+    @property
+    def verify_host_keys(self) -> bool:
+        """
+            A value indicating if unknown host keys are rejected (``True``) or auto-accepted (``False``).
+        """
+        return self._verify_host_keys
 
     def lookup_user_by_uid(self, uid: int, update: bool = True) -> Union[str, None]:
         """
@@ -328,18 +388,15 @@ class SshBase(ISystemContext):
                     pkey = self._load_key(cl_keyraw, cl_keypasswd)
 
                 ssh_client = SshClient()
-                # ssh_client.set_missing_host_key_policy(paramiko.AutoAddPolicy()) # TODO: Implement policy
+                self._apply_host_key_policy(ssh_client)
 
-                if self._jump is not None:
-                    # proxy = paramiko.ProxyCommand(self._jump)
-                    logger.warning("Jump host (ProxyCommand) not yet supported in SshClient. Ignoring jump host.")
-                    # ssh_client.connect(self._ipaddr, port=self._port, username=cl_username, password=cl_password,
-                    #                 pkey=pkey, allow_agent=cl_allow_agent, sock = proxy, look_for_keys=self._look_for_keys)
-                    ssh_client.connect(self._ipaddr, port=self._port, username=cl_username, password=cl_password,
-                                    pkey=pkey, allow_agent=cl_allow_agent, look_for_keys=self._look_for_keys)
-                else:
-                    ssh_client.connect(self._ipaddr, port=self._port, username=cl_username, password=cl_password,
-                                    pkey=pkey, allow_agent=cl_allow_agent, look_for_keys=self._look_for_keys)
+                # A jump host is refused by the constructor, so the connection always goes straight to the
+                # target.  The host key is looked up under the address connected to and under the configured
+                # host name, which is the name a known_hosts file normally records.
+                ssh_client.connect(self._ipaddr, port=self._port, username=cl_username, password=cl_password,
+                                pkey=pkey, allow_agent=cl_allow_agent, look_for_keys=self._look_for_keys,
+                                host_key_aliases=[self._host],
+                                allow_legacy_algorithms=self._allow_legacy_algorithms)
                 
                 break
 
@@ -372,6 +429,41 @@ class SshBase(ISystemContext):
             raise ConnectionError(errmsg)
 
         return ssh_client
+
+    def _apply_host_key_policy(self, ssh_client: SshClient):
+        """
+            Applies the host key verification settings of this object to an SshClient.
+
+            :param ssh_client: The :class:`SshClient` to configure before it connects.
+        """
+        if self._verify_host_keys:
+            # Verify against the known_hosts files and reject unknown keys.
+            ssh_client.load_system_host_keys()
+            if self._known_hosts_path is not None:
+                ssh_client.load_host_keys(self._known_hosts_path)
+            ssh_client.set_missing_host_key_policy(RejectPolicy())
+        else:
+            # Explicit opt-out: auto-accept unknown host keys (convenient for ephemeral
+            # lab devices; does NOT protect against MITM).
+            ssh_client.set_missing_host_key_policy(AutoAddPolicy())
+        return
+
+    def _apply_decode_errors(self, stdout: str, stderr: str, aspects: AspectsCmd) -> Tuple[str, str]:
+        """
+            Applies the output decode error handler selected by the aspects.  The SSH helpers decode
+            with 'surrogateescape', which keeps undecodable bytes, so the conversion is lossless.
+
+            :param stdout: The standard output of the command.
+            :param stderr: The error output of the command.
+            :param aspects: The aspects of the call; ``aspects.decode_errors`` selects the handler.  Aspects
+                            from an interop release without that setting use the default.
+
+            :returns: The standard output and error output decoded with the selected handler.
+        """
+        decode_errors = getattr(aspects, "decode_errors", DEFAULT_OUTPUT_DECODE_ERRORS)
+        stdout = redecode_output(stdout, decode_errors)
+        stderr = redecode_output(stderr, decode_errors)
+        return stdout, stderr
 
     def _directory(self, ssh_client: SshClient, root_dir: str) -> dict:
         """
@@ -546,6 +638,7 @@ class SshBase(ISystemContext):
                 status, stdout, stderr = self._ssh_execute_command(ssh_runner, command, pty_params=pty_params,
                     inactivity_timeout=inactivity_timeout, inactivity_interval=inactivity_interval)
 
+            stdout, stderr = self._apply_decode_errors(stdout, stderr, aspects)
             self._log_command_result(command, status, stdout, stderr, exp_status, logging_pattern)
 
         # DO_UNTIL_SUCCESS, run the command until we get a successful expected result or a completion timeout has occured
@@ -560,6 +653,7 @@ class SshBase(ISystemContext):
                     status, stdout, stderr = self._ssh_execute_command(ssh_runner, command, pty_params=pty_params,
                         inactivity_timeout=inactivity_timeout, inactivity_interval=inactivity_interval)
 
+                stdout, stderr = self._apply_decode_errors(stdout, stderr, aspects)
                 self._log_command_result(command, status, stdout, stderr, exp_status, logging_pattern)
 
                 if isinstance(exp_status, int):
@@ -596,6 +690,7 @@ class SshBase(ISystemContext):
                     status, stdout, stderr = self._ssh_execute_command(ssh_runner, command, pty_params=pty_params,
                         inactivity_timeout=inactivity_timeout, inactivity_interval=inactivity_interval)
 
+                stdout, stderr = self._apply_decode_errors(stdout, stderr, aspects)
                 self._log_command_result(command, status, stdout, stderr, exp_status, logging_pattern)
 
                 if isinstance(exp_status, int):

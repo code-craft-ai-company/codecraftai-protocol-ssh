@@ -13,6 +13,20 @@ Highlights
 - SFTP and tunnel support in ``sshsftp.py`` and ``sshtunnel.py``.
 - RFC-aligned implementations of the SSH transport and user authentication layers.
 
+Security Defaults
+=================
+
+- Host keys are verified against ``~/.ssh/known_hosts`` (and ``known_hosts_path``); unknown host keys are
+  rejected. Pass ``verify_host_keys=False`` to ``SshAgent`` / ``SshSession`` only for ephemeral lab devices.
+- Only SHA-2 based algorithms are offered: ``curve25519-sha256``, ``diffie-hellman-group14-sha256``,
+  ``ssh-ed25519``, ``rsa-sha2-512`` / ``rsa-sha2-256``, ``aes*-ctr``, ``hmac-sha2-256`` / ``hmac-sha2-512``.
+  The legacy SHA-1 based algorithms (``diffie-hellman-group14-sha1``, ``ssh-rsa`` host key and user key
+  signatures, ``hmac-sha1``) are not offered by default, and a server that supports nothing else is refused with
+  a ``ProtocolError`` that says so. For an old server that cannot be upgraded, opt in explicitly with
+  ``allow_legacy_algorithms=True`` on ``SshAgent`` / ``SshSession`` / ``SshClient.connect`` (or
+  ``SshTransport.set_allow_legacy_algorithms(True)``); the legacy algorithms are then offered after every SHA-2
+  one, so a server that supports SHA-2 is never downgraded. ``disabled_algorithms`` still applies on top.
+
 Repository Structure
 ====================
 
