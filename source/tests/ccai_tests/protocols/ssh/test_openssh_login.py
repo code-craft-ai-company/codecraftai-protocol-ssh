@@ -162,9 +162,10 @@ class TestOpenSshRsaHostKey(HostKeyPolicyTests, OpenSshTestCase):
 
 class TestOpenSshEcdsaHostKey(HostKeyPolicyTests, OpenSshTestCase):
     """
-        P1 ecdsa: the client offers no ecdsa-sha2-* host key algorithm, so a server whose only host key is ECDSA
-        cannot be reached at all.  Every policy test fails at algorithm negotiation instead of at the host key
-        check it is about.
+        P1 ecdsa: the client asks for an ecdsa-sha2-* host key only when the host is already recorded with an ECDSA
+        key (W12 S1), so the Known and Changed policy tests pass.  A host that is not yet known is not offered
+        ECDSA, so the two tests of an unknown host still fail at algorithm negotiation (pending decision: offer
+        ECDSA host key algorithms to every host).
     """
     SERVER_OPTIONS = {"host_key_algorithms": ["ecdsa"]}
     HOST_KEY_LABEL = "ecdsa"
@@ -184,30 +185,6 @@ class TestOpenSshEcdsaHostKey(HostKeyPolicyTests, OpenSshTestCase):
             P1 ecdsa: the connection fails at negotiation, not with SshHostKeyError.
         """
         HostKeyPolicyTests.test_reject_policy_refuses_an_unknown_host_key(self)
-        return
-
-    @unittest.expectedFailure
-    def test_reject_policy_accepts_a_known_host_key(self):
-        """
-            P1 ecdsa: a known ECDSA host key still cannot be negotiated.
-        """
-        HostKeyPolicyTests.test_reject_policy_accepts_a_known_host_key(self)
-        return
-
-    @unittest.expectedFailure
-    def test_known_hosts_file_entry_is_accepted(self):
-        """
-            P1 ecdsa: a known_hosts ECDSA entry still cannot be negotiated.
-        """
-        HostKeyPolicyTests.test_known_hosts_file_entry_is_accepted(self)
-        return
-
-    @unittest.expectedFailure
-    def test_changed_host_key_is_refused_even_when_auto_adding(self):
-        """
-            P1 ecdsa: the connection fails at negotiation, not with the DIFFERENT host key error.
-        """
-        HostKeyPolicyTests.test_changed_host_key_is_refused_even_when_auto_adding(self)
         return
 
 

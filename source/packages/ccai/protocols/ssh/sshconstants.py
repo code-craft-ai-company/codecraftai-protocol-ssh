@@ -9,6 +9,8 @@ SSH_MSG_UNIMPLEMENTED = 3
 SSH_MSG_DEBUG = 4
 SSH_MSG_SERVICE_REQUEST = 5
 SSH_MSG_SERVICE_ACCEPT = 6
+# RFC 8308 section 2.3: the extension negotiation message, sent by the server after its first SSH_MSG_NEWKEYS.
+SSH_MSG_EXT_INFO = 7
 
 # Key Exchange
 SSH_MSG_KEXINIT = 20
@@ -27,6 +29,8 @@ SSH_MSG_KEX_ECDH_REPLY = 31
 # (1 to 19, except the service request and accept), the algorithm negotiation messages (20 to 29) and the
 # messages of the key exchange method (30 to 49) may be sent.
 SSH_MSG_KEX_RANGE_LAST = 49
+# The first number of the range specific to the negotiated key exchange method.
+SSH_MSG_KEX_METHOD_FIRST = 30
 
 # User Authentication
 SSH_MSG_USERAUTH_REQUEST = 50
@@ -35,6 +39,17 @@ SSH_MSG_USERAUTH_SUCCESS = 52
 SSH_MSG_USERAUTH_BANNER = 53
 # Method specific; only sent in answer to a 'publickey' query without a signature (RFC 4252 section 7).
 SSH_MSG_USERAUTH_PK_OK = 60
+# The same number for the 'password' method: the server asks for a new password (RFC 4252 section 8).
+SSH_MSG_USERAUTH_PASSWD_CHANGEREQ = 60
+# The 'keyboard-interactive' method (RFC 4256 section 3.2 and 3.4).
+SSH_MSG_USERAUTH_INFO_REQUEST = 60
+SSH_MSG_USERAUTH_INFO_RESPONSE = 61
+# RFC 4252 section 6: the numbers 50 to 79 belong to the authentication protocol.
+SSH_MSG_USERAUTH_RANGE_FIRST = 50
+SSH_MSG_USERAUTH_RANGE_LAST = 79
+# RFC 4254 / RFC 4250 section 4.1.2: the connection protocol uses 80 to 127.
+SSH_MSG_CONNECTION_RANGE_FIRST = 80
+SSH_MSG_CONNECTION_RANGE_LAST = 127
 
 # Connection Protocol
 SSH_MSG_GLOBAL_REQUEST = 80

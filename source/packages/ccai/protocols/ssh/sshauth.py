@@ -27,6 +27,9 @@ RSA_PUBLICKEY_ALGORITHMS = ("rsa-sha2-256", "ssh-rsa")
 # The public key signature algorithms that are only used after an opt-in to the legacy SHA-1 algorithms.
 LEGACY_PUBLICKEY_ALGORITHMS = ("ssh-rsa",)
 
+# The most prompts accepted in one keyboard-interactive SSH_MSG_USERAUTH_INFO_REQUEST (RFC 4256 section 3.2).
+MAX_KEYBOARD_INTERACTIVE_PROMPTS = 100
+
 class SshAuthError(Exception):
     pass
 
@@ -52,6 +55,10 @@ class SshAuthAgent:
         self.disabled_pubkey_algorithms = ()
         # True when the caller opted in to the legacy SHA-1 "ssh-rsa" signature for an old server.
         self.allow_legacy_algorithms = False
+        # Keyboard-interactive (RFC 4256): True while authenticate_keyboard_interactive() runs, and the
+        # server's latest SSH_MSG_USERAUTH_INFO_REQUEST as (title, instructions, prompts) until it is answered.
+        self._keyboard_interactive_active = False
+        self._info_request = None
 
     def request_userauth_service(self):
         """
@@ -208,6 +215,94 @@ class SshAuthAgent:
             raise SshAuthError("Authentication failed")
         return
 
+    def authenticate_keyboard_interactive(self, username: str, handler, submethods: str = ""):
+        """
+            Attempt keyboard-interactive authentication (RFC 4256).  The server sends zero or more
+            SSH_MSG_USERAUTH_INFO_REQUEST messages; each is answered with the responses ``handler`` returns.
+
+            :param username: The name of the user to authenticate as.
+            :param handler: A callable ``handler(title, instructions, prompts)`` where ``prompts`` is a list of
+                            ``(prompt, echo)`` tuples; it returns a list with one response string per prompt.
+                            This is the signature of paramiko's ``auth_interactive`` handler.
+            :param submethods: The submethods hint for the server (RFC 4256 section 3.1), usually empty.
+
+            :raises: SshAuthError if the server refuses, TimeoutError if it does not answer.
+        """
+        self.username = username
+        self.request_userauth_service()
+
+        pkt = SshPacket(sshconstants.SSH_MSG_USERAUTH_REQUEST)
+        pkt.add_string(self.username)
+        pkt.add_string(self.service)
+        pkt.add_string("keyboard-interactive")
+        pkt.add_string("") # language tag (deprecated)
+        pkt.add_string(submethods)
+
+        self._info_request = None
+        self._keyboard_interactive_active = True
+        try:
+            self.event.clear()
+            self.transport.send_packet(pkt)
+
+            while True:
+                answered = self._wait_for_event(self.event)
+                if answered is not True:
+                    raise TimeoutError("Auth request timed out")
+
+                info_request = self._info_request
+                if info_request is None:
+                    # SSH_MSG_USERAUTH_SUCCESS or SSH_MSG_USERAUTH_FAILURE.
+                    break
+
+                self._info_request = None
+                title, instructions, prompts = info_request
+                responses = list(handler(title, instructions, prompts))
+                if len(responses) != len(prompts):
+                    err_msg = "The keyboard-interactive handler returned {} responses for {} prompts.".format(
+                        len(responses), len(prompts))
+                    raise SshAuthError(err_msg)
+
+                reply = SshPacket(sshconstants.SSH_MSG_USERAUTH_INFO_RESPONSE)
+                reply.add_uint32(len(responses))
+                for response in responses:
+                    reply.add_string(response)
+
+                self.event.clear()
+                self.transport.send_packet(reply)
+        finally:
+            self._keyboard_interactive_active = False
+
+        if self.authenticated is not True:
+            if self.last_exception is not None:
+                raise self.last_exception
+            raise SshAuthError("Authentication failed")
+        return
+
+    def _handle_info_request(self, packet: SshPacket):
+        """
+            Records an SSH_MSG_USERAUTH_INFO_REQUEST (RFC 4256 section 3.2) for the waiting
+            :meth:`authenticate_keyboard_interactive` and wakes it.
+
+            :param packet: The message, positioned after its message number.
+        """
+        title = packet.get_string().decode('utf-8', errors='replace')
+        instructions = packet.get_string().decode('utf-8', errors='replace')
+        packet.get_string() # language tag
+        prompt_count = packet.get_uint32()
+        if prompt_count > MAX_KEYBOARD_INTERACTIVE_PROMPTS:
+            raise SshAuthError("The server sent {} keyboard-interactive prompts; at most {} are accepted.".format(
+                prompt_count, MAX_KEYBOARD_INTERACTIVE_PROMPTS))
+
+        prompts = []
+        for _ in range(prompt_count):
+            prompt = packet.get_string().decode('utf-8', errors='replace')
+            echo = packet.get_boolean()
+            prompts.append((prompt, echo))
+
+        self._info_request = (title, instructions, prompts)
+        self.event.set()
+        return
+
     def _send_auth_request(self, method: str, password: str = None):
         pkt = SshPacket(sshconstants.SSH_MSG_USERAUTH_REQUEST)
         pkt.add_string(self.username)
@@ -251,6 +346,9 @@ class SshAuthAgent:
         elif msg_id == sshconstants.SSH_MSG_USERAUTH_BANNER:
             banner = packet.get_string().decode('utf-8')
             logger.info(f"Auth Banner: {banner}")
+        elif msg_id == sshconstants.SSH_MSG_USERAUTH_INFO_REQUEST and self._keyboard_interactive_active is True:
+            # Number 60 is method specific; it is an INFO_REQUEST only during keyboard-interactive.
+            self._handle_info_request(packet)
         else:
             logger.warning(f"Unknown auth packet: {msg_id}")
         return

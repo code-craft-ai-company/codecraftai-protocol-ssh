@@ -14,6 +14,8 @@ class SshPacket:
         self.message_id = message_id
         self.payload = bytearray(payload)
         self._position = 0
+        # The sequence number of a packet read from the wire (RFC 4253 section 6.4), None for a packet built here.
+        self.sequence_number = None
 
     @property
     def remaining(self) -> bytes:

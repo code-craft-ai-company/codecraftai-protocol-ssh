@@ -5,15 +5,15 @@ import struct
 import os
 import hashlib
 from cryptography.hazmat.primitives import constant_time, hashes, hmac, serialization
-from cryptography.hazmat.primitives.asymmetric import dh, rsa, ed25519, x25519
+from cryptography.hazmat.primitives.asymmetric import dh, ec, rsa, ed25519, x25519
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from cryptography.hazmat.backends import default_backend
 
-from ccai.errors.exceptions import ProtocolError, SemanticError
+from ccai.errors.exceptions import ConfigurationError, ProtocolError, SemanticError
 
 from ccai.protocols.ssh import sshconstants
 from ccai.protocols.ssh.sshpacket import SshPacket
-from ccai.protocols.ssh.sshkeys import SshRSAKey, SshEd25519Key
+from ccai.protocols.ssh.sshkeys import ECDSA_KEY_TYPES, SshRSAKey, SshEd25519Key, public_key_from_blob
 
 # Setup logger
 logger = logging.getLogger(__name__)
@@ -24,30 +24,108 @@ logger = logging.getLogger(__name__)
 # up to 4 GiB.
 MAX_PACKET_LENGTH = 256 * 1024
 
+# RFC 4253 section 4.2: the identification string, including its CR LF, is at most 255 characters.
+MAX_VERSION_LINE_LENGTH = 255
+
 # The key exchange methods, most preferred first, and the hash each one uses for the exchange hash and the key
-# derivation (RFC 8731 for curve25519-sha256, RFC 8268 for diffie-hellman-group14-sha256).
+# derivation (RFC 8731 for curve25519-sha256, RFC 5656 for ecdh-sha2-nistp*, RFC 8268 for the
+# diffie-hellman-group14/16 SHA-2 methods).
 KEX_CURVE25519_SHA256 = "curve25519-sha256"
 KEX_CURVE25519_SHA256_LIBSSH = "curve25519-sha256@libssh.org"
+KEX_ECDH_NISTP256 = "ecdh-sha2-nistp256"
+KEX_ECDH_NISTP384 = "ecdh-sha2-nistp384"
+KEX_ECDH_NISTP521 = "ecdh-sha2-nistp521"
+KEX_DH_GROUP16_SHA512 = "diffie-hellman-group16-sha512"
 KEX_DH_GROUP14_SHA256 = "diffie-hellman-group14-sha256"
 KEX_DH_GROUP14_SHA1 = "diffie-hellman-group14-sha1"
 
 KEX_ALGORITHM_HASHES = {
     KEX_CURVE25519_SHA256: "sha256",
     KEX_CURVE25519_SHA256_LIBSSH: "sha256",
+    KEX_ECDH_NISTP256: "sha256",
+    KEX_ECDH_NISTP384: "sha384",
+    KEX_ECDH_NISTP521: "sha512",
+    KEX_DH_GROUP16_SHA512: "sha512",
     KEX_DH_GROUP14_SHA256: "sha256",
     KEX_DH_GROUP14_SHA1: "sha1",
 }
 
-KEX_ECDH_ALGORITHMS = (KEX_CURVE25519_SHA256, KEX_CURVE25519_SHA256_LIBSSH)
+# The elliptic curve methods.  All of them exchange the ephemeral public keys Q_C and Q_S as strings
+# (SSH_MSG_KEX_ECDH_INIT / SSH_MSG_KEX_ECDH_REPLY, RFC 5656 section 4); curve25519 uses raw 32 byte keys
+# (RFC 8731), the NIST curves SEC1 uncompressed points.
+KEX_CURVE25519_ALGORITHMS = (KEX_CURVE25519_SHA256, KEX_CURVE25519_SHA256_LIBSSH)
+KEX_NIST_ECDH_CURVES = {
+    KEX_ECDH_NISTP256: ec.SECP256R1,
+    KEX_ECDH_NISTP384: ec.SECP384R1,
+    KEX_ECDH_NISTP521: ec.SECP521R1,
+}
+KEX_ECDH_ALGORITHMS = KEX_CURVE25519_ALGORITHMS + tuple(KEX_NIST_ECDH_CURVES.keys())
+
+# The modular groups of the finite field Diffie-Hellman methods: the 2048-bit group 14 and the 4096-bit group 16
+# of RFC 3526, both with generator 2.
+DH_GROUP14_PRIME = int('FFFFFFFFFFFFFFFFC90FDAA22168C234C4C6628B80DC1CD1'
+                       '29024E088A67CC74020BBEA63B139B22514A08798E3404DD'
+                       'EF9519B3CD3A431B302B0A6DF25F14374FE1356D6D51C245'
+                       'E485B576625E7EC6F44C42E9A637ED6B0BFF5CB6F406B7ED'
+                       'EE386BFB5A899FA5AE9F24117C4B1FE649286651ECE45B3D'
+                       'C2007CB8A163BF0598DA48361C55D39A69163FA8FD24CF5F'
+                       '83655D23DCA3AD961C62F356208552BB9ED529077096966D'
+                       '670C354E4ABC9804F1746C08CA18217C32905E462E36CE3B'
+                       'E39E772C180E86039B2783A2EC07A28FB5C55DF06F4C52C9'
+                       'DE2BCBF6955817183995497CEA956AE515D2261898FA0510'
+                       '15728E5A8AACAA68FFFFFFFFFFFFFFFF', 16)
+DH_GROUP16_PRIME = int('FFFFFFFFFFFFFFFFC90FDAA22168C234C4C6628B80DC1CD1'
+                       '29024E088A67CC74020BBEA63B139B22514A08798E3404DD'
+                       'EF9519B3CD3A431B302B0A6DF25F14374FE1356D6D51C245'
+                       'E485B576625E7EC6F44C42E9A637ED6B0BFF5CB6F406B7ED'
+                       'EE386BFB5A899FA5AE9F24117C4B1FE649286651ECE45B3D'
+                       'C2007CB8A163BF0598DA48361C55D39A69163FA8FD24CF5F'
+                       '83655D23DCA3AD961C62F356208552BB9ED529077096966D'
+                       '670C354E4ABC9804F1746C08CA18217C32905E462E36CE3B'
+                       'E39E772C180E86039B2783A2EC07A28FB5C55DF06F4C52C9'
+                       'DE2BCBF6955817183995497CEA956AE515D2261898FA0510'
+                       '15728E5A8AAAC42DAD33170D04507A33A85521ABDF1CBA64'
+                       'ECFB850458DBEF0A8AEA71575D060C7DB3970F85A6E1E4C7'
+                       'ABF5AE8CDB0933D71E8C94E04A25619DCEE3D2261AD2EE6B'
+                       'F12FFA06D98A0864D87602733EC86A64521F2B18177B200C'
+                       'BBE117577A615D6C770988C0BAD946E208E24FA074E5AB31'
+                       '43DB5BFCE0FD108E4B82D120A92108011A723C12A787E6D7'
+                       '88719A10BDBA5B2699C327186AF4E23C1A946834B6150BDA'
+                       '2583E9CA2AD44CE8DBBBC2DB04DE8EF92E8EFC141FBECAA6'
+                       '287C59474E6BC05D99B2964FA090C3A2233BA186515BE7ED'
+                       '1F612970CEE2D7AFB81BDD762170481CD0069127D5B05AA9'
+                       '93B4EA988D8FDDC186FFB7DC90A6C08F4DF435C934063199'
+                       'FFFFFFFFFFFFFFFF', 16)
+DH_GENERATOR = 2
+KEX_DH_GROUP_PRIMES = {
+    KEX_DH_GROUP16_SHA512: DH_GROUP16_PRIME,
+    KEX_DH_GROUP14_SHA256: DH_GROUP14_PRIME,
+    KEX_DH_GROUP14_SHA1: DH_GROUP14_PRIME,
+}
+
+# The pseudo-algorithms that are only ever listed in the kex_algorithms name-list of the first SSH_MSG_KEXINIT
+# and never negotiated: strict key exchange (OpenSSH PROTOCOL section 1.10, the Terrapin countermeasure) and the
+# client's request for SSH_MSG_EXT_INFO (RFC 8308 section 2.1).
+KEX_STRICT_CLIENT = "kex-strict-c-v00@openssh.com"
+KEX_STRICT_SERVER = "kex-strict-s-v00@openssh.com"
+EXT_INFO_CLIENT = "ext-info-c"
 
 # The host key signature algorithms, most preferred first, and the type of the host key blob each one signs
-# with (RFC 8709 for ssh-ed25519, RFC 8332 for the SHA-2 RSA signatures).
+# with (RFC 8709 for ssh-ed25519, RFC 5656 for ECDSA, RFC 8332 for the SHA-2 RSA signatures).
 HOST_KEY_ALGORITHM_KEY_TYPES = {
     "ssh-ed25519": "ssh-ed25519",
+    "ecdsa-sha2-nistp256": "ecdsa-sha2-nistp256",
+    "ecdsa-sha2-nistp384": "ecdsa-sha2-nistp384",
+    "ecdsa-sha2-nistp521": "ecdsa-sha2-nistp521",
     "rsa-sha2-512": "ssh-rsa",
     "rsa-sha2-256": "ssh-rsa",
     "ssh-rsa": "ssh-rsa",
 }
+
+# The ECDSA host key algorithms.  The server offers them for its ECDSA host keys.  The client asks for them only
+# when the host is already recorded with an ECDSA key (from known_hosts): offering them for every host would
+# change the client's default offer, which the existing tests pin; that change is a pending decision.
+ECDSA_HOST_KEY_ALGORITHMS = tuple(ECDSA_KEY_TYPES.keys())
 
 # The ciphers, most preferred first, and their key length in bytes.  All are AES in counter mode (RFC 4344),
 # which has a 16 byte block and a 16 byte initial counter.
@@ -114,6 +192,12 @@ KEX_WAIT_POLL_INTERVAL = 1.0
 CLOSE_SEND_TIMEOUT = 2.0
 CLOSE_JOIN_TIMEOUT = 5.0
 
+class SshNegotiationError(ProtocolError):
+    """
+        The two sides of a key exchange have no algorithm in common in some category (RFC 4253 section 7.1).
+    """
+
+
 class SshTransport(threading.Thread):
     """
     SSH Transport Layer implementation.
@@ -121,10 +205,39 @@ class SshTransport(threading.Thread):
     Run as a thread to handle incoming data.
     """
 
-    def __init__(self, sock: socket.socket):
+    def __init__(self, sock: socket.socket, *, server_mode: bool = False):
+        """
+            :param sock: The connected socket.
+            :param server_mode: ``False`` (default) for the client role, ``True`` for the server role.  Both roles
+                                share the packet framing, ciphers, MACs, keys and algorithm policy; the server
+                                role answers the key exchange and signs it with its host keys
+                                (``server_host_keys``) and is started with :meth:`start_server`.
+        """
         # A daemon thread: a transport that was never closed must not keep the interpreter from exiting.
         super().__init__(daemon=True)
         self.sock = sock
+        self.server_mode = server_mode
+        # The server role's private host keys (sshkeys HostKey objects); one per key type is used.
+        self.server_host_keys = []
+        # The public key signature algorithms the server accepts for user authentication, announced to a client
+        # that asks for SSH_MSG_EXT_INFO as 'server-sig-algs' (RFC 8308 section 3.1).
+        self.server_sig_algs = []
+        # Whether strict key exchange is offered in the first SSH_MSG_KEXINIT ('kex-strict-c-v00@openssh.com'
+        # for the client, 'kex-strict-s-v00@openssh.com' for the server).  It is in effect when both sides offer
+        # it (OpenSSH PROTOCOL section 1.10).
+        self.offer_strict_kex = True
+        # True once both sides offered strict key exchange in their first SSH_MSG_KEXINIT.
+        self.strict_kex = False
+        # The number of peer SSH_MSG_KEXINIT messages received, and the packets that arrived before the first one.
+        self._peer_kexinit_count = 0
+        self._packets_before_first_kexinit = 0
+        # True from the peer's SSH_MSG_KEXINIT until its SSH_MSG_NEWKEYS.
+        self._peer_kexinit_pending = False
+        # The server role: True while waiting for the client's first key exchange method message.
+        self._expecting_kex_method_init = False
+        # The server role: whether the client asked for SSH_MSG_EXT_INFO, and whether it has been sent.
+        self._peer_wants_ext_info = False
+        self._ext_info_sent = False
         self.active = False
         self.stop_event = threading.Event()
         self.lock = threading.Lock()
@@ -261,13 +374,38 @@ class SshTransport(threading.Thread):
         # 4. Start processing thread
         self.start()
 
+    def start_server(self):
+        """
+            Starts the server role: the reader thread exchanges the identification strings, sends our
+            SSH_MSG_KEXINIT and then answers the client's key exchange.  The caller waits on ``kex_complete`` (or
+            simply handles the messages that follow it) and checks ``kex_error``.
+
+            :raises: SemanticError if the transport is not in the server role or has no host key.
+        """
+        if self.server_mode is not True:
+            raise SemanticError("start_server() needs a transport created with server_mode=True.")
+        if len(self.server_host_keys) == 0:
+            raise SemanticError("start_server() needs at least one host key in 'server_host_keys'.")
+
+        self.active = True
+        self.start()
+        return
+
     def run(self):
         """
         Main loop for reading packets from the socket.
         """
         logger.info("Transport thread started")
+        handshake_pending = self.server_mode
         while self.active and not self.stop_event.is_set():
             try:
+                if handshake_pending is True:
+                    # The server role does its handshake on this thread, so a slow client never holds up the
+                    # thread that accepts connections.
+                    handshake_pending = False
+                    self._server_handshake()
+                    continue
+
                 packet = self._read_packet()
                 if packet:
                     self._process_packet(packet)
@@ -279,7 +417,11 @@ class SshTransport(threading.Thread):
                 # close()) is expected; exit quietly.
                 if self.stop_event.is_set():
                     break
-                logger.error(f"Error in transport loop: {e}")
+                if self.server_mode is True and isinstance(e, ConnectionError):
+                    # A client that disconnects or drops the connection is routine for a server.
+                    logger.info(f"SSH client connection ended: {e}")
+                else:
+                    logger.error(f"Error in transport loop: {e}")
                 self.close_error = e
                 # If the failure happened before key exchange finished, record it
                 # and release any caller waiting on kex_complete so it can raise
@@ -287,9 +429,80 @@ class SshTransport(threading.Thread):
                 if not self.kex_complete.is_set():
                     self.kex_error = e
                     self.kex_complete.set()
-                self.close()
+                if self.server_mode is True:
+                    reason, description = self._disconnect_reason_for(e)
+                    self.close(reason=reason, description=description)
+                    if isinstance(e, (SemanticError, ConfigurationError)):
+                        # An application handler (they run on this thread) misused the API or is misconfigured:
+                        # the connection is closed, and the error is not downgraded; it propagates to the thread's
+                        # excepthook.
+                        logger.info("Transport thread stopped")
+                        raise
+                else:
+                    self.close()
                 break
         logger.info("Transport thread stopped")
+
+    @staticmethod
+    def _disconnect_reason_for(error: Exception) -> tuple:
+        """
+            Chooses the SSH_MSG_DISCONNECT reason the server role sends when its reader loop fails (RFC 4253
+            section 11.1).  The description never carries data from the peer.
+
+            :param error: The exception that ended the loop.
+
+            :returns: A tuple of the reason code and the description.
+        """
+        if isinstance(error, SshNegotiationError):
+            rtnval = (sshconstants.SSH_DISCONNECT_KEY_EXCHANGE_FAILED, "No matching algorithm")
+        elif isinstance(error, (ProtocolError, IndexError, ValueError, struct.error)):
+            rtnval = (sshconstants.SSH_DISCONNECT_PROTOCOL_ERROR, "Protocol error")
+        elif "MAC Verification Failed" in str(error):
+            rtnval = (sshconstants.SSH_DISCONNECT_MAC_ERROR, "Corrupted MAC on input")
+        else:
+            rtnval = (sshconstants.SSH_DISCONNECT_BY_APPLICATION, "Closed by server")
+        return rtnval
+
+    def _server_handshake(self):
+        """
+            The server role's start of the connection: send our identification string, read the client's and send
+            our SSH_MSG_KEXINIT (RFC 4253 sections 4.2 and 7.1).
+        """
+        self._send_version()
+        self._receive_client_version()
+        self.send_kex_init()
+        return
+
+    def _receive_client_version(self):
+        """
+            Reads the client's identification string (RFC 4253 section 4.2).  Only the server may send other
+            lines first, so the client's first line must be its identification: "SSH-2.0-..." (or "SSH-1.99-...",
+            which announces SSH 2 compatibility).  The line is bounded to 255 bytes including CR LF; like OpenSSH,
+            a bare LF is accepted as the line end.
+
+            :raises: ProtocolError if the line is too long, not an SSH 2 identification or contains a NUL;
+                     ConnectionError if the client closes the connection first.
+        """
+        line = bytearray()
+        while True:
+            recv = self.sock.recv(1)
+            if not recv:
+                raise ConnectionError("The client closed the connection before sending its identification string.")
+            line.extend(recv)
+            if line.endswith(b"\n"):
+                break
+            if len(line) >= MAX_VERSION_LINE_LENGTH:
+                raise ProtocolError("The client's identification string is longer than {} bytes.".format(
+                    MAX_VERSION_LINE_LENGTH))
+
+        text = bytes(line).rstrip(b"\r\n")
+        valid = (text.startswith(b"SSH-2.0-") or text.startswith(b"SSH-1.99-")) and b"\x00" not in text
+        if valid is not True:
+            # The peer's line is not quoted: it is untrusted data.
+            raise ProtocolError("The client did not send an SSH 2.0 identification string.")
+
+        self.remote_version = text.decode("utf-8", errors="replace")
+        return
 
     def is_active(self) -> bool:
         """
@@ -319,19 +532,23 @@ class SshTransport(threading.Thread):
             handler()
         return
 
-    def close(self):
+    def close(self, *, reason: int = sshconstants.SSH_DISCONNECT_BY_APPLICATION,
+              description: str = "Closed by application"):
         """
             Closes the transport: tells the peer with SSH_MSG_DISCONNECT, shuts the socket down so the reader
             thread blocked in ``recv`` wakes up and the peer sees the end of the connection, runs the close
             handlers and waits for the reader thread to exit.  It may be called more than once and from any
             thread, including the reader thread.
+
+            :param reason: The SSH_MSG_DISCONNECT reason code (RFC 4253 section 11.1).
+            :param description: The human readable description sent with it.
         """
         was_active = self.active
         self.active = False
         self.stop_event.set()
 
         if was_active is True:
-            self._send_disconnect()
+            self._send_disconnect(reason, description)
 
         try:
             # Closing a socket does not interrupt a recv() that another thread is blocked in, and while that
@@ -367,12 +584,16 @@ class SshTransport(threading.Thread):
                                CLOSE_JOIN_TIMEOUT)
         return
 
-    def _send_disconnect(self):
+    def _send_disconnect(self, reason: int = sshconstants.SSH_DISCONNECT_BY_APPLICATION,
+                         description: str = "Closed by application"):
         """
             Sends SSH_MSG_DISCONNECT (RFC 4253 section 11.1) without waiting long for a peer that has stopped
             reading or for another sender.
+
+            :param reason: The reason code.
+            :param description: The description.
         """
-        pkt = SshPacket.create_disconnect(sshconstants.SSH_DISCONNECT_BY_APPLICATION, "Closed by application")
+        pkt = SshPacket.create_disconnect(reason, description)
 
         acquired = self.lock.acquire(timeout=CLOSE_SEND_TIMEOUT)
         if acquired is True:
@@ -640,7 +861,17 @@ class SshTransport(threading.Thread):
         available = self._available_algorithms(category, self.allow_legacy_algorithms)
         offered = [name for name in available if name not in disabled]
 
-        if category == "keys" and len(self.preferred_host_key_types) > 0:
+        if category == "keys" and self.server_mode is True:
+            # The server offers the signature algorithms of the host keys it holds.
+            held_key_types = [key.get_name() for key in self.server_host_keys]
+            offered = [name for name in offered if HOST_KEY_ALGORITHM_KEY_TYPES[name] in held_key_types]
+        elif category == "keys":
+            # The client asks for an ECDSA host key only when the host is already recorded with one (see
+            # ECDSA_HOST_KEY_ALGORITHMS).
+            offered = [name for name in offered if name not in ECDSA_HOST_KEY_ALGORITHMS or
+                       HOST_KEY_ALGORITHM_KEY_TYPES[name] in self.preferred_host_key_types]
+
+        if category == "keys" and self.server_mode is not True and len(self.preferred_host_key_types) > 0:
             # Ask first for a key of a type that is already recorded for this host, so a host that is known
             # by its RSA key is not rejected because it also has an Ed25519 key.
             known = [name for name in offered
@@ -660,7 +891,7 @@ class SshTransport(threading.Thread):
         pkt = SshPacket(sshconstants.SSH_MSG_KEXINIT)
         cookie = os.urandom(16)
         pkt.add_bytes(cookie) # 16-byte cookie: raw bytes, NOT a length-prefixed string
-        pkt.add_name_list(self._offered_algorithms("kex")) # kex_algorithms
+        pkt.add_name_list(self._kex_name_list()) # kex_algorithms
         pkt.add_name_list(self._offered_algorithms("keys")) # server_host_key_algorithms
         pkt.add_name_list(self._offered_algorithms("ciphers")) # encryption_algorithms_client_to_server
         pkt.add_name_list(self._offered_algorithms("ciphers")) # encryption_algorithms_server_to_client
@@ -689,9 +920,35 @@ class SshTransport(threading.Thread):
             # reader thread must find the payload when the peer's reply arrives.
             self._kex_in_progress = True
             self.kex_init_sent = True
-            self.client_kex_init_payload = payload
+            if self.server_mode is True:
+                self.server_kex_init_payload = payload
+            else:
+                self.client_kex_init_payload = payload
             self._write_payload_locked(payload)
         return
+
+    def _kex_name_list(self) -> list:
+        """
+            The kex_algorithms name-list of our SSH_MSG_KEXINIT.  The first SSH_MSG_KEXINIT of the connection also
+            carries the strict key exchange pseudo-algorithm of our role (OpenSSH PROTOCOL section 1.10); later
+            ones never do.  The pseudo-algorithm is placed before the legacy SHA-1 algorithms, which stay last
+            (MYT-221); it is never negotiated, so its position does not matter to the peer.
+
+            :returns: The list of names.
+        """
+        offered = self._offered_algorithms("kex")
+
+        pseudo_algorithms = []
+        if self.session_id is None and self.offer_strict_kex is True:
+            if self.server_mode is True:
+                pseudo_algorithms.append(KEX_STRICT_SERVER)
+            else:
+                pseudo_algorithms.append(KEX_STRICT_CLIENT)
+
+        legacy = [name for name in offered if name in LEGACY_ALGORITHMS["kex"]]
+        modern = [name for name in offered if name not in LEGACY_ALGORITHMS["kex"]]
+        rtnval = modern + pseudo_algorithms + legacy
+        return rtnval
 
     def _rekey_needed(self) -> bool:
         """
@@ -802,14 +1059,19 @@ class SshTransport(threading.Thread):
                  if constant_time.bytes_eq(mac, expected_mac) is not True:
                      raise Exception("MAC Verification Failed!")
 
+             # The sequence number of this packet, for an SSH_MSG_UNIMPLEMENTED answer (RFC 4253 section 11.4).
+             received_seqno = self.seqno_in
+
              # The inbound sequence number increments for every packet received,
-             # encrypted or not, and is never reset.
+             # encrypted or not, and is only reset by strict key exchange (at each SSH_MSG_NEWKEYS).
              self.seqno_in = (self.seqno_in + 1) & 0xffffffff
 
              self._bytes_in_since_kex += 4 + packet_len
              self._packets_in_since_kex += 1
 
-             return SshPacket(payload=payload)
+             received = SshPacket(payload=payload)
+             received.sequence_number = received_seqno
+             return received
              
         except (ConnectionError, struct.error) as e:
             logger.warning(f"Read error: {e}")
@@ -869,20 +1131,32 @@ class SshTransport(threading.Thread):
         # Extract message ID
         if not packet.payload:
             return
-        
+
         msg_id = packet.payload[0]
-        # Rewrap packet with correct ID
-        # Wait, my Packet class assumes payload includes msg_id if unpacked? 
-        # Packet(payload=...) puts it in payload.
-        # packet.get_byte() gets the first byte.
-        
-        # Let's peek
-        # msg_id is already in payload[0]
-        
         logger.debug(f"Received packet {msg_id}")
-        
+
+        self._check_strict_kex_order(msg_id)
+
         if msg_id == sshconstants.SSH_MSG_KEXINIT:
             self._handle_kex_init(packet)
+        elif self.server_mode is True and msg_id == sshconstants.SSH_MSG_KEXDH_INIT:
+            # SSH_MSG_KEXDH_INIT and SSH_MSG_KEX_ECDH_INIT share the number 30.
+            if self._ignore_next_kex_packet is True:
+                # The client guessed the key exchange method wrong and sent its first packet anyway.
+                self._ignore_next_kex_packet = False
+            elif self._expecting_kex_method_init is not True:
+                raise ProtocolError("The SSH client sent a key exchange message while none was expected.")
+            elif self.kex_algorithm in KEX_ECDH_ALGORITHMS:
+                self._expecting_kex_method_init = False
+                self._handle_kex_ecdh_init(packet)
+            else:
+                self._expecting_kex_method_init = False
+                self._handle_kexdh_init(packet)
+        elif self.server_mode is True and \
+                sshconstants.SSH_MSG_KEX_METHOD_FIRST <= msg_id <= sshconstants.SSH_MSG_KEX_RANGE_LAST:
+            # Group exchange (RFC 4419) and every other method specific message: this server does not use them.
+            raise ProtocolError("The SSH client sent key exchange message {}, which this server does not use.".format(
+                msg_id))
         elif msg_id == sshconstants.SSH_MSG_KEXDH_REPLY:
             if self._ignore_next_kex_packet is True:
                 # The peer guessed the key exchange method wrong and sent its first packet anyway.
@@ -898,15 +1172,19 @@ class SshTransport(threading.Thread):
             if self._awaiting_peer_newkeys is not True:
                 raise ProtocolError("The SSH peer sent SSH_MSG_NEWKEYS before the key exchange was finished.")
             self._awaiting_peer_newkeys = False
-            # Server NEWKEYS is the last cleartext message; activate the inbound
-            # cipher/MAC now so subsequent server traffic decrypts, then signal
+            self._peer_kexinit_pending = False
+            if self.strict_kex is True:
+                # Strict key exchange: the inbound sequence number restarts at zero after every NEWKEYS.
+                self.seqno_in = 0
+            # The peer's NEWKEYS is its last message under the old keys; activate the inbound
+            # cipher/MAC now so subsequent traffic decrypts, then signal
             # that key exchange is complete.
             self._activate_incoming()
             self.kex_complete.set()
         elif msg_id == sshconstants.SSH_MSG_DISCONNECT:
             # Raised so the transport loop records the peer's reason for whoever is waiting on the
             # transport, instead of the waiter timing out without a hint of the cause.
-            err_msg = self._describe_disconnect(packet)
+            err_msg = self._describe_disconnect(packet, "client" if self.server_mode is True else "server")
             raise ConnectionError(err_msg)
         elif msg_id == sshconstants.SSH_MSG_IGNORE:
             pass
@@ -923,12 +1201,53 @@ class SshTransport(threading.Thread):
                     self.packet_queue.append(packet)
         return
 
+    def _check_strict_kex_order(self, msg_id: int):
+        """
+            Enforces strict key exchange (OpenSSH PROTOCOL section 1.10, the Terrapin countermeasure): during the
+            initial key exchange only the key exchange messages (and SSH_MSG_DISCONNECT) may arrive, and the
+            peer's SSH_MSG_KEXINIT must be its first message.  Messages that are valid at any other time, such as
+            SSH_MSG_IGNORE and SSH_MSG_DEBUG, are refused too.
+
+            :param msg_id: The number of the message just received.
+
+            :raises: ProtocolError when strict key exchange is in effect and the message is out of order.
+        """
+        if self._peer_kexinit_count == 0 and msg_id != sshconstants.SSH_MSG_KEXINIT:
+            # Counted before strict key exchange is known: it is decided by the peer's first SSH_MSG_KEXINIT.
+            self._packets_before_first_kexinit += 1
+
+        if self.strict_kex is True and self.kex_complete.is_set() is False:
+            allowed = msg_id in (sshconstants.SSH_MSG_KEXINIT, sshconstants.SSH_MSG_NEWKEYS,
+                                 sshconstants.SSH_MSG_DISCONNECT) or \
+                sshconstants.SSH_MSG_KEX_METHOD_FIRST <= msg_id <= sshconstants.SSH_MSG_KEX_RANGE_LAST
+            if allowed is not True:
+                raise ProtocolError("The SSH peer sent message {} during the initial key exchange, which strict key "
+                                    "exchange does not allow.".format(msg_id))
+        return
+
+    def send_unimplemented(self, packet: SshPacket):
+        """
+            Answers a message this side does not implement with SSH_MSG_UNIMPLEMENTED, which carries the
+            message's sequence number (RFC 4253 section 11.4).
+
+            :param packet: The message, as read from the wire.
+        """
+        sequence_number = packet.sequence_number
+        if sequence_number is None:
+            sequence_number = 0
+
+        reply = SshPacket(sshconstants.SSH_MSG_UNIMPLEMENTED)
+        reply.add_uint32(sequence_number)
+        self.send_packet(reply)
+        return
+
     @staticmethod
-    def _describe_disconnect(packet: SshPacket) -> str:
+    def _describe_disconnect(packet: SshPacket, peer_role: str = "server") -> str:
         """
             Builds the error message for an SSH_MSG_DISCONNECT from the peer (RFC 4253 section 11.1).
 
             :param packet: The received message, starting with its message number.
+            :param peer_role: "server" or "client", the peer's role for the message.
 
             :returns: The message, with the peer's reason code and description when they can be read.
         """
@@ -945,7 +1264,7 @@ class SshTransport(threading.Thread):
             description = payload[9:9 + description_len].decode('utf-8', errors='replace')
 
         err_msg_lines = [
-            "The SSH server closed the connection (SSH_MSG_DISCONNECT).",
+            "The SSH {} closed the connection (SSH_MSG_DISCONNECT).".format(peer_role),
             "REASON: {}".format(reason_text),
             "DESCRIPTION: {}".format(description),
         ]
@@ -961,15 +1280,19 @@ class SshTransport(threading.Thread):
         return
 
     def _handle_kex_init(self, packet):
+        if self.server_mode is True and self._peer_kexinit_pending is True:
+            raise ProtocolError("The SSH client sent a second SSH_MSG_KEXINIT before it finished the key exchange.")
+
         self.kex_init_rcvd = True
         logger.info("Received KEXINIT")
-        
-        # Store for hash H
-        # Packet payload contains the bytes properly (with msg_id at 0 if unpacked directly?)
-        # My _read_packet returns Packet(payload=...). Payload starts with message_id.
-        self.server_kex_init_payload = packet.payload
-        
-        # Parse the server's proposals.  to_bytes() starts with the message number whether the packet came
+
+        # Store for hash H.  The payload starts with the message number (I_C / I_S of RFC 4253 section 8).
+        if self.server_mode is True:
+            self.client_kex_init_payload = packet.payload
+        else:
+            self.server_kex_init_payload = packet.payload
+
+        # Parse the peer's proposals.  to_bytes() starts with the message number whether the packet came
         # off the wire (the number is the first payload byte) or was built with a message number.
         proposal = SshPacket(payload=packet.to_bytes())
         proposal.get_byte() # SSH_MSG_KEXINIT
@@ -978,8 +1301,15 @@ class SshTransport(threading.Thread):
         for _ in range(10):
             name_lists.append(proposal.get_name_list())
         first_kex_packet_follows = proposal.get_boolean()
+        proposal.get_uint32() # reserved
         self._peer_proposals = name_lists
-        
+
+        first_peer_kexinit = self._peer_kexinit_count == 0
+        self._peer_kexinit_count += 1
+        self._peer_kexinit_pending = True
+        if first_peer_kexinit is True:
+            self._note_first_peer_kexinit(name_lists[0])
+
         if self._kex_in_progress is not True:
             # The peer started a key re-exchange.  RFC 4253 section 9: it must be answered with our own
             # SSH_MSG_KEXINIT, and the exchange hash is computed over this new pair of payloads.
@@ -987,11 +1317,35 @@ class SshTransport(threading.Thread):
 
         self._negotiate_algorithms(first_kex_packet_follows)
 
+    def _note_first_peer_kexinit(self, peer_kex_algorithms: list):
+        """
+            Reads the pseudo-algorithms of the peer's first SSH_MSG_KEXINIT: strict key exchange (both roles) and
+            the client's request for SSH_MSG_EXT_INFO (server role).  Later SSH_MSG_KEXINIT messages never change
+            them (OpenSSH PROTOCOL section 1.10, RFC 8308 section 2.1).
+
+            :param peer_kex_algorithms: The peer's kex_algorithms name-list.
+
+            :raises: ProtocolError if strict key exchange is in effect and the peer sent something before its
+                     SSH_MSG_KEXINIT.
+        """
+        peer_strict_marker = KEX_STRICT_SERVER
+        if self.server_mode is True:
+            peer_strict_marker = KEX_STRICT_CLIENT
+            self._peer_wants_ext_info = EXT_INFO_CLIENT in peer_kex_algorithms
+
+        if self.offer_strict_kex is True and peer_strict_marker in peer_kex_algorithms:
+            self.strict_kex = True
+            logger.info("Strict key exchange is in effect")
+            if self._packets_before_first_kexinit > 0:
+                raise ProtocolError("The SSH peer sent {} message(s) before its SSH_MSG_KEXINIT, which strict key "
+                                    "exchange does not allow.".format(self._packets_before_first_kexinit))
+        return
+
     def _negotiate_algorithms(self, first_kex_packet_follows: bool = False):
         """
             Chooses the algorithms of the key exchange from our proposal and the peer's (RFC 4253 section
-            7.1: the first algorithm on the client's list that the server also supports) and sends the first
-            message of the chosen key exchange method.
+            7.1: the first algorithm on the client's list that the server also supports).  The client then sends
+            the first message of the chosen key exchange method; the server waits for it.
 
             :param first_kex_packet_follows: The flag from the peer's SSH_MSG_KEXINIT.
 
@@ -999,12 +1353,25 @@ class SshTransport(threading.Thread):
         """
         peer = self._peer_proposals
 
+        # The name-lists in wire order: kex, host key, then cipher, MAC and compression client to server
+        # followed by server to client.  'out' and 'in' are this side's sending and receiving directions.
+        c2s_index, s2c_index = 0, 1
+        if self.server_mode is True:
+            out_index, in_index = s2c_index, c2s_index
+        else:
+            out_index, in_index = c2s_index, s2c_index
+        direction_names = ("client to server", "server to client")
+
         kex_algorithm = self._choose_algorithm("key exchange", self._offered_algorithms("kex"), peer[0])
         host_key_algorithm = self._choose_algorithm("host key", self._offered_algorithms("keys"), peer[1])
-        cipher_out = self._choose_algorithm("client to server cipher", self._offered_algorithms("ciphers"), peer[2])
-        cipher_in = self._choose_algorithm("server to client cipher", self._offered_algorithms("ciphers"), peer[3])
-        mac_out = self._choose_algorithm("client to server MAC", self._offered_algorithms("macs"), peer[4])
-        mac_in = self._choose_algorithm("server to client MAC", self._offered_algorithms("macs"), peer[5])
+        cipher_out = self._choose_algorithm("{} cipher".format(direction_names[out_index]),
+                                            self._offered_algorithms("ciphers"), peer[2 + out_index])
+        cipher_in = self._choose_algorithm("{} cipher".format(direction_names[in_index]),
+                                           self._offered_algorithms("ciphers"), peer[2 + in_index])
+        mac_out = self._choose_algorithm("{} MAC".format(direction_names[out_index]),
+                                         self._offered_algorithms("macs"), peer[4 + out_index])
+        mac_in = self._choose_algorithm("{} MAC".format(direction_names[in_index]),
+                                        self._offered_algorithms("macs"), peer[4 + in_index])
         self._choose_algorithm("client to server compression", ["none"], peer[6])
         self._choose_algorithm("server to client compression", ["none"], peer[7])
 
@@ -1024,10 +1391,22 @@ class SshTransport(threading.Thread):
             # only valid if both of its guesses were right.
             guessed_right = len(peer[0]) > 0 and peer[0][0] == kex_algorithm and \
                 len(peer[1]) > 0 and peer[1][0] == host_key_algorithm
+            if self.server_mode is True:
+                # The server role follows RFC 4253 section 7 as OpenSSH reads it: the guess is right only when
+                # both sides prefer the same kex and host key algorithms (the first entries of both lists match).
+                # A client that guessed its own first choice resends after a wrong guess, so a server that judged
+                # the guess by the negotiated algorithm alone would misread the next packet.
+                our_kex = self._offered_algorithms("kex")
+                our_keys = self._offered_algorithms("keys")
+                guessed_right = len(peer[0]) > 0 and len(our_kex) > 0 and peer[0][0] == our_kex[0] and \
+                    len(peer[1]) > 0 and len(our_keys) > 0 and peer[1][0] == our_keys[0]
             if guessed_right is False:
                 self._ignore_next_kex_packet = True
 
-        if kex_algorithm in KEX_ECDH_ALGORITHMS:
+        if self.server_mode is True:
+            # The client speaks first in every method this server implements.
+            self._expecting_kex_method_init = True
+        elif kex_algorithm in KEX_ECDH_ALGORITHMS:
             self._send_kex_ecdh_init()
         else:
             self._send_kexdh_init()
@@ -1035,7 +1414,9 @@ class SshTransport(threading.Thread):
 
     def _choose_algorithm(self, category: str, ours: list, theirs: list) -> str:
         """
-            Picks the first of our algorithms that the peer also supports.
+            Picks the first algorithm on the client's list that the server also supports (RFC 4253 section 7.1).
+            In the client role that is the first of ours the peer supports, in the server role the first of the
+            peer's that we support.
 
             :param category: What is being negotiated, for the error message.
             :param ours: Our algorithms, most preferred first.
@@ -1044,51 +1425,64 @@ class SshTransport(threading.Thread):
             :returns: The chosen algorithm name.
             :raises: ProtocolError if there is none in common.
         """
+        client_list, server_list = ours, theirs
+        if self.server_mode is True:
+            client_list, server_list = theirs, ours
+
         chosen = None
-        for name in ours:
-            if name in theirs:
+        for name in client_list:
+            if name in server_list:
                 chosen = name
                 break
 
         if chosen is None:
+            peer_name = self.hostname
+            if self.server_mode is True:
+                peer_name = self.remote_version
             err_msg_lines = [
-                "The SSH client and the server '{}' have no {} algorithm in common.".format(self.hostname, category),
-                "CLIENT OFFERS: {}".format(", ".join(ours)),
-                "SERVER OFFERS: {}".format(", ".join(theirs)),
+                "The SSH client and the server '{}' have no {} algorithm in common.".format(peer_name, category),
+                "CLIENT OFFERS: {}".format(", ".join(client_list)),
+                "SERVER OFFERS: {}".format(", ".join(server_list)),
             ]
             legacy_names = [name for names in LEGACY_ALGORITHMS.values() for name in names]
-            server_legacy = [name for name in theirs if name in legacy_names]
-            if self.allow_legacy_algorithms is not True and len(server_legacy) > 0:
-                err_msg_lines.extend([
-                    "",
-                    "The server supports legacy SHA-1 based algorithms ({}), which this client does not offer".format(
-                        ", ".join(server_legacy)),
-                    "by default.  Upgrade the server, or pass allow_legacy_algorithms=True to connect to it anyway.",
-                ])
+            peer_legacy = [name for name in theirs if name in legacy_names]
+            if self.allow_legacy_algorithms is not True and len(peer_legacy) > 0:
+                if self.server_mode is True:
+                    err_msg_lines.extend([
+                        "",
+                        "The client offers legacy SHA-1 based algorithms ({}), which this server does not".format(
+                            ", ".join(peer_legacy)),
+                        "offer by default.  Upgrade the client, or allow legacy algorithms on the server.",
+                    ])
+                else:
+                    err_msg_lines.extend([
+                        "",
+                        "The server supports legacy SHA-1 based algorithms ({}), which this client does not offer".format(
+                            ", ".join(peer_legacy)),
+                        "by default.  Upgrade the server, or pass allow_legacy_algorithms=True to connect to it anyway.",
+                    ])
             err_msg = os.linesep.join(err_msg_lines)
-            raise ProtocolError(err_msg)
+            raise SshNegotiationError(err_msg)
 
         return chosen
 
-    def _send_kexdh_init(self):
-        logger.info("Sending KEXDH_INIT")
-        # Generate DH key pair (Group 14: 2048-bit MODP)
-        params = dh.DHParameterNumbers(p=int('FFFFFFFFFFFFFFFFC90FDAA22168C234C4C6628B80DC1CD1'
-                                             '29024E088A67CC74020BBEA63B139B22514A08798E3404DD'
-                                             'EF9519B3CD3A431B302B0A6DF25F14374FE1356D6D51C245'
-                                             'E485B576625E7EC6F44C42E9A637ED6B0BFF5CB6F406B7ED'
-                                             'EE386BFB5A899FA5AE9F24117C4B1FE649286651ECE45B3D'
-                                             'C2007CB8A163BF0598DA48361C55D39A69163FA8FD24CF5F'
-                                             '83655D23DCA3AD961C62F356208552BB9ED529077096966D'
-                                             '670C354E4ABC9804F1746C08CA18217C32905E462E36CE3B'
-                                             'E39E772C180E86039B2783A2EC07A28FB5C55DF06F4C52C9'
-                                             'DE2BCBF6955817183995497CEA956AE515D2261898FA0510'
-                                             '15728E5A8AACAA68FFFFFFFFFFFFFFFF', 16),
-                                       g=2)
+    def _new_dh_private_key(self):
+        """
+            Generates our ephemeral key for the negotiated finite field Diffie-Hellman group and records the
+            group's parameters in ``dh_parameters``.
+        """
+        prime = KEX_DH_GROUP_PRIMES[self.kex_algorithm]
+        params = dh.DHParameterNumbers(p=prime, g=DH_GENERATOR)
         self.dh_parameters = params.parameters(default_backend())
         self.dh_private_key = self.dh_parameters.generate_private_key()
         self.dh_public_key = self.dh_private_key.public_key()
-        
+        return
+
+    def _send_kexdh_init(self):
+        logger.info("Sending KEXDH_INIT")
+        # Generate the DH key pair of the negotiated group (group 14: 2048-bit, group 16: 4096-bit MODP).
+        self._new_dh_private_key()
+
         e = self.dh_public_key.public_numbers().y
         
         # Send packet
@@ -1096,16 +1490,70 @@ class SshTransport(threading.Thread):
         pkt.add_mpint(e)
         self.send_packet(pkt)
 
+    def _new_ecdh_private_key(self):
+        """
+            Generates our ephemeral key for the negotiated elliptic curve method and records its public part as
+            the bytes sent on the wire (Q_C or Q_S): 32 raw bytes for curve25519 (RFC 8731), a SEC1 uncompressed
+            point for the NIST curves (RFC 5656 section 4).
+        """
+        if self.kex_algorithm in KEX_CURVE25519_ALGORITHMS:
+            self.ecdh_private_key = x25519.X25519PrivateKey.generate()
+            self.ecdh_public_bytes = self.ecdh_private_key.public_key().public_bytes(
+                encoding=serialization.Encoding.Raw,
+                format=serialization.PublicFormat.Raw
+            )
+        else:
+            curve_class = KEX_NIST_ECDH_CURVES[self.kex_algorithm]
+            self.ecdh_private_key = ec.generate_private_key(curve_class())
+            self.ecdh_public_bytes = self.ecdh_private_key.public_key().public_bytes(
+                encoding=serialization.Encoding.X962,
+                format=serialization.PublicFormat.UncompressedPoint
+            )
+        return
+
+    def _compute_ecdh_shared_secret(self, peer_public_bytes: bytes) -> int:
+        """
+            Computes the shared secret K of an elliptic curve exchange from the peer's ephemeral public key.
+
+            :param peer_public_bytes: Q_S (client role) or Q_C (server role) as received.
+
+            :returns: K as an integer: the X25519 output read as an unsigned big-endian number (RFC 8731 section
+                      3.1), or the x-coordinate of the shared point for the NIST curves (RFC 5656 section 4).
+            :raises: ProtocolError if the peer's key is not a valid key for the curve.
+        """
+        peer_public_bytes = bytes(peer_public_bytes)
+        if self.kex_algorithm in KEX_CURVE25519_ALGORITHMS:
+            if len(peer_public_bytes) != 32:
+                raise ProtocolError("The SSH peer sent a Curve25519 public key that is not 32 bytes long.")
+            peer_public_key = x25519.X25519PublicKey.from_public_bytes(peer_public_bytes)
+            try:
+                # exchange() refuses a peer key that yields the all-zero shared secret, as RFC 8731 section 3
+                # requires.
+                shared_key = self.ecdh_private_key.exchange(peer_public_key)
+            except ValueError as exchange_err:
+                raise ProtocolError("The SSH peer's Curve25519 public key is not acceptable.") from exchange_err
+        else:
+            curve_class = KEX_NIST_ECDH_CURVES[self.kex_algorithm]
+            # RFC 5656 section 4: Q is an uncompressed point; from_encoded_point checks that it is on the curve
+            # (section 4 requires the receiver to validate it, see also section 3.1.1).
+            if len(peer_public_bytes) == 0 or peer_public_bytes[0] != 0x04:
+                raise ProtocolError("The SSH peer's ECDH public key is not an uncompressed point.")
+            try:
+                peer_public_key = ec.EllipticCurvePublicKey.from_encoded_point(curve_class(), peer_public_bytes)
+                shared_key = self.ecdh_private_key.exchange(ec.ECDH(), peer_public_key)
+            except ValueError as point_err:
+                raise ProtocolError("The SSH peer's ECDH public key is not a valid point on the curve.") \
+                    from point_err
+
+        rtnval = int.from_bytes(shared_key, byteorder='big')
+        return rtnval
+
     def _send_kex_ecdh_init(self):
         """
-            Starts a curve25519-sha256 key exchange (RFC 8731): sends our ephemeral X25519 public key.
+            Starts an elliptic curve key exchange (RFC 8731, RFC 5656 section 4): sends our ephemeral public key.
         """
         logger.info("Sending KEX_ECDH_INIT")
-        self.ecdh_private_key = x25519.X25519PrivateKey.generate()
-        self.ecdh_public_bytes = self.ecdh_private_key.public_key().public_bytes(
-            encoding=serialization.Encoding.Raw,
-            format=serialization.PublicFormat.Raw
-        )
+        self._new_ecdh_private_key()
 
         pkt = SshPacket(sshconstants.SSH_MSG_KEX_ECDH_INIT)
         pkt.add_string(self.ecdh_public_bytes) # Q_C
@@ -1149,7 +1597,7 @@ class SshTransport(threading.Thread):
 
     def _handle_kex_ecdh_reply(self, packet: SshPacket):
         """
-            Handles SSH_MSG_KEX_ECDH_REPLY of a curve25519-sha256 key exchange (RFC 8731, RFC 5656 section 4).
+            Handles SSH_MSG_KEX_ECDH_REPLY of an elliptic curve key exchange (RFC 8731, RFC 5656 section 4).
 
             :param packet: The received message, starting with its message number.
         """
@@ -1169,31 +1617,170 @@ class SshTransport(threading.Thread):
         if not self.host_key:
             raise Exception("Unsupported host key type")
 
-        if len(server_public_bytes) != 32:
-            raise ProtocolError("The SSH server sent a Curve25519 public key that is not 32 bytes long.")
-
-        peer_public_key = x25519.X25519PublicKey.from_public_bytes(server_public_bytes)
-        # exchange() refuses a peer key that yields the all-zero shared secret, as RFC 8731 section 3 requires.
-        shared_key = self.ecdh_private_key.exchange(peer_public_key)
-
-        # RFC 8731 section 3.1: the 32 bytes are interpreted as an unsigned, big-endian integer and K is that
-        # integer encoded as an mpint.
-        self.shared_secret_K = int.from_bytes(shared_key, byteorder='big')
-
-        h_pkt = SshPacket()
-        h_pkt.add_string(self.local_version)
-        h_pkt.add_string(self.remote_version)
-        h_pkt.add_string(self.client_kex_init_payload) # I_C
-        h_pkt.add_string(self.server_kex_init_payload) # I_S
-        h_pkt.add_string(host_key_bytes) # K_S
-        h_pkt.add_string(self.ecdh_public_bytes) # Q_C
-        h_pkt.add_string(server_public_bytes) # Q_S
-        h_pkt.add_mpint(self.shared_secret_K) # K
-
-        self.exchange_hash_H = self._kex_hash(h_pkt.payload)
+        self.shared_secret_K = self._compute_ecdh_shared_secret(server_public_bytes)
+        self.exchange_hash_H = self._compute_ecdh_exchange_hash(host_key_bytes, self.ecdh_public_bytes,
+                                                                server_public_bytes, self.shared_secret_K)
 
         self._finish_key_exchange(host_key_bytes, signature_blob)
         return
+
+    def _compute_ecdh_exchange_hash(self, host_key_bytes: bytes, client_public: bytes, server_public: bytes,
+                                    shared_secret_k: int) -> bytes:
+        """
+            H = HASH(V_C || V_S || I_C || I_S || K_S || Q_C || Q_S || K) (RFC 5656 section 4, RFC 8731 section 3).
+
+            :returns: The exchange hash.
+        """
+        h_pkt = SshPacket()
+        h_pkt.add_string(self._client_version())
+        h_pkt.add_string(self._server_version())
+        h_pkt.add_string(self.client_kex_init_payload) # I_C
+        h_pkt.add_string(self.server_kex_init_payload) # I_S
+        h_pkt.add_string(host_key_bytes) # K_S
+        h_pkt.add_string(client_public) # Q_C
+        h_pkt.add_string(server_public) # Q_S
+        h_pkt.add_mpint(shared_secret_k) # K
+
+        rtnval = self._kex_hash(h_pkt.payload)
+        return rtnval
+
+    def _client_version(self) -> str:
+        """
+            :returns: V_C, the client's identification string without CR LF.
+        """
+        rtnval = self.local_version
+        if self.server_mode is True:
+            rtnval = self.remote_version
+        return rtnval
+
+    def _server_version(self) -> str:
+        """
+            :returns: V_S, the server's identification string without CR LF.
+        """
+        rtnval = self.remote_version
+        if self.server_mode is True:
+            rtnval = self.local_version
+        return rtnval
+
+    @staticmethod
+    def _check_message_end(packet: SshPacket, message_name: str):
+        """
+            :param packet: A message that has been parsed to its last field.
+            :param message_name: The message, for the error.
+
+            :raises: ProtocolError if bytes follow the last field.
+        """
+        if len(packet.remaining) != 0:
+            raise ProtocolError("The SSH peer's {} has {} unexpected trailing bytes.".format(
+                message_name, len(packet.remaining)))
+        return
+
+    def _handle_kexdh_init(self, packet: SshPacket):
+        """
+            The server role's answer to SSH_MSG_KEXDH_INIT of a finite field Diffie-Hellman exchange (RFC 4253
+            section 8, RFC 8268): computes K and H, signs H with the host key and sends SSH_MSG_KEXDH_REPLY
+            followed by SSH_MSG_NEWKEYS.
+
+            :param packet: The received message, starting with its message number.
+
+            :raises: ProtocolError if e is outside (1, p-1) or the message is malformed.
+        """
+        logger.info("Received KEXDH_INIT")
+        packet.get_byte()
+        client_e = packet.get_mpint()
+        self._check_message_end(packet, "SSH_MSG_KEXDH_INIT")
+
+        self._new_dh_private_key()
+        prime = self.dh_parameters.parameter_numbers().p
+        # RFC 4253 section 8: e must be in [1, p-1]; like OpenSSH the trivial values 1 and p-1 are refused too.
+        if not (1 < client_e < prime - 1):
+            raise ProtocolError("The SSH client's Diffie-Hellman public value e is out of range.")
+
+        server_f = self.dh_public_key.public_numbers().y
+        peer_public_key = dh.DHPublicNumbers(client_e, self.dh_parameters.parameter_numbers()).public_key(
+            default_backend())
+        shared_key = self.dh_private_key.exchange(peer_public_key)
+        self.shared_secret_K = int.from_bytes(shared_key, byteorder='big')
+
+        host_key = self._server_host_key_for(self.host_key_algorithm)
+        host_key_bytes = bytes(host_key.as_bytes())
+        self.exchange_hash_H = self._compute_exchange_hash(host_key_bytes, client_e, server_f, self.shared_secret_K)
+
+        reply = SshPacket(sshconstants.SSH_MSG_KEXDH_REPLY)
+        reply.add_string(host_key_bytes) # K_S
+        reply.add_mpint(server_f) # f
+        reply.add_string(self._sign_exchange_hash(host_key)) # signature of H
+        self.send_packet(reply)
+
+        self._send_newkeys()
+        return
+
+    def _handle_kex_ecdh_init(self, packet: SshPacket):
+        """
+            The server role's answer to SSH_MSG_KEX_ECDH_INIT of an elliptic curve exchange (RFC 5656 section 4,
+            RFC 8731): computes K and H, signs H with the host key and sends SSH_MSG_KEX_ECDH_REPLY followed by
+            SSH_MSG_NEWKEYS.
+
+            :param packet: The received message, starting with its message number.
+
+            :raises: ProtocolError if Q_C is not a valid public key or the message is malformed.
+        """
+        logger.info("Received KEX_ECDH_INIT")
+        packet.get_byte()
+        client_public_bytes = packet.get_string()
+        self._check_message_end(packet, "SSH_MSG_KEX_ECDH_INIT")
+
+        self._new_ecdh_private_key()
+        self.shared_secret_K = self._compute_ecdh_shared_secret(client_public_bytes)
+
+        host_key = self._server_host_key_for(self.host_key_algorithm)
+        host_key_bytes = bytes(host_key.as_bytes())
+        self.exchange_hash_H = self._compute_ecdh_exchange_hash(host_key_bytes, client_public_bytes,
+                                                                self.ecdh_public_bytes, self.shared_secret_K)
+
+        reply = SshPacket(sshconstants.SSH_MSG_KEX_ECDH_REPLY)
+        reply.add_string(host_key_bytes) # K_S
+        reply.add_string(self.ecdh_public_bytes) # Q_S
+        reply.add_string(self._sign_exchange_hash(host_key)) # signature of H
+        self.send_packet(reply)
+
+        self._send_newkeys()
+        return
+
+    def _server_host_key_for(self, host_key_algorithm: str):
+        """
+            :param host_key_algorithm: The negotiated host key algorithm.
+
+            :returns: The server's host key of the type that algorithm signs with.
+            :raises: ProtocolError if no such key is held (the algorithm would not have been offered).
+        """
+        key_type = HOST_KEY_ALGORITHM_KEY_TYPES[host_key_algorithm]
+        rtnval = None
+        for key in self.server_host_keys:
+            if key.get_name() == key_type:
+                rtnval = key
+                break
+
+        if rtnval is None:
+            raise ProtocolError("The SSH server holds no '{}' host key.".format(key_type))
+        return rtnval
+
+    def _sign_exchange_hash(self, host_key) -> bytes:
+        """
+            Signs the exchange hash H with the host key and the negotiated signature algorithm (RFC 4253 section
+            6.6): string algorithm name, string signature.
+
+            :param host_key: The server's private host key.
+
+            :returns: The signature blob.
+        """
+        signature = host_key.sign(self.exchange_hash_H, algorithm=self.host_key_algorithm)
+
+        blob = SshPacket()
+        blob.add_string(self.host_key_algorithm)
+        blob.add_string(signature)
+        rtnval = bytes(blob.payload)
+        return rtnval
 
     def _finish_key_exchange(self, host_key_bytes: bytes, signature_blob: bytes):
         """
@@ -1285,6 +1872,9 @@ class SshTransport(threading.Thread):
             key_bytes = pkt.get_string()
             pub_key = ed25519.Ed25519PublicKey.from_public_bytes(key_bytes)
             return SshEd25519Key(pub_key=pub_key)
+        elif key_type in ECDSA_KEY_TYPES:
+            # RFC 5656 section 3.1; the blob is validated (curve identifier, point on the curve) by the parser.
+            return public_key_from_blob(data)
         else:
             logger.warning(f"Unknown host key type: {key_type}")
             return None
@@ -1339,8 +1929,8 @@ class SshTransport(threading.Thread):
         
         # H calculation requires packing data into a buffer.
         h_pkt = SshPacket()
-        h_pkt.add_string(self.local_version)
-        h_pkt.add_string(self.remote_version)
+        h_pkt.add_string(self._client_version())
+        h_pkt.add_string(self._server_version())
         h_pkt.add_string(self.client_kex_init_payload) # I_C
         h_pkt.add_string(self.server_kex_init_payload) # I_S
         h_pkt.add_string(host_key_bytes) # K_S
@@ -1361,18 +1951,23 @@ class SshTransport(threading.Thread):
 
     def _activate_outgoing(self):
         """
-        Activate the client->server cipher and MAC. Called immediately after the
-        client sends its NEWKEYS, so subsequent outbound packets are encrypted.
-        Keys 'C'/'A'/'E' per RFC 4253 section 7.2.
+        Activate our outbound cipher and MAC. Called immediately after we send
+        our NEWKEYS, so subsequent outbound packets are encrypted.
+        Keys 'C'/'A'/'E' (client to server) per RFC 4253 section 7.2 for the client role,
+        'D'/'B'/'F' (server to client) for the server role.
         """
         self._ensure_session_id()
+
+        iv_letter, key_letter, mac_letter = b'A', b'C', b'E'
+        if self.server_mode is True:
+            iv_letter, key_letter, mac_letter = b'B', b'D', b'F'
 
         key_len = CIPHER_ALGORITHM_KEY_LENGTHS[self.cipher_out_algorithm]
         iv_len = CIPHER_BLOCK_SIZE
         mac_hash, mac_len = MAC_ALGORITHM_HASHES[self.mac_out_algorithm]
-        c2s_iv = self._compute_key(b'A', iv_len)
-        c2s_key = self._compute_key(b'C', key_len)
-        c2s_mac_key = self._compute_key(b'E', mac_len)
+        c2s_iv = self._compute_key(iv_letter, iv_len)
+        c2s_key = self._compute_key(key_letter, key_len)
+        c2s_mac_key = self._compute_key(mac_letter, mac_len)
 
         cipher_enc = Cipher(algorithms.AES(c2s_key), modes.CTR(c2s_iv), backend=default_backend())
         self.encryptor = cipher_enc.encryptor()
@@ -1385,18 +1980,23 @@ class SshTransport(threading.Thread):
 
     def _activate_incoming(self):
         """
-        Activate the server->client cipher and MAC. Called after the client
-        receives the server's NEWKEYS, so subsequent inbound packets decrypt.
-        Keys 'D'/'B'/'F' per RFC 4253 section 7.2.
+        Activate our inbound cipher and MAC. Called after we
+        receive the peer's NEWKEYS, so subsequent inbound packets decrypt.
+        Keys 'D'/'B'/'F' (server to client) per RFC 4253 section 7.2 for the client role,
+        'C'/'A'/'E' (client to server) for the server role.
         """
         self._ensure_session_id()
+
+        iv_letter, key_letter, mac_letter = b'B', b'D', b'F'
+        if self.server_mode is True:
+            iv_letter, key_letter, mac_letter = b'A', b'C', b'E'
 
         key_len = CIPHER_ALGORITHM_KEY_LENGTHS[self.cipher_in_algorithm]
         iv_len = CIPHER_BLOCK_SIZE
         mac_hash, mac_len = MAC_ALGORITHM_HASHES[self.mac_in_algorithm]
-        s2c_iv = self._compute_key(b'B', iv_len)
-        s2c_key = self._compute_key(b'D', key_len)
-        s2c_mac_key = self._compute_key(b'F', mac_len)
+        s2c_iv = self._compute_key(iv_letter, iv_len)
+        s2c_key = self._compute_key(key_letter, key_len)
+        s2c_mac_key = self._compute_key(mac_letter, mac_len)
 
         cipher_dec = Cipher(algorithms.AES(s2c_key), modes.CTR(s2c_iv), backend=default_backend())
         self.decryptor = cipher_dec.decryptor()
@@ -1465,11 +2065,19 @@ class SshTransport(threading.Thread):
         with self._send_condition:
             self._write_payload_locked(payload)
             logger.info("Sent NEWKEYS")
-            # Everything the client sends after its NEWKEYS must be encrypted, so
+            if self.strict_kex is True:
+                # Strict key exchange: the outbound sequence number restarts at zero after every NEWKEYS.
+                self.seqno_out = 0
+            # Everything we send after our NEWKEYS must be encrypted, so
             # activate the outbound direction now. The inbound direction is activated
-            # only when the server's NEWKEYS arrives (see _process_packet).
+            # only when the peer's NEWKEYS arrives (see _process_packet).
             self._activate_outgoing()
             self._awaiting_peer_newkeys = True
+
+            if self.server_mode is True and self._peer_wants_ext_info is True and self._ext_info_sent is False:
+                # RFC 8308 section 2.4: sent as the next packet after the server's first NEWKEYS.
+                self._ext_info_sent = True
+                self._write_payload_locked(self._build_ext_info())
 
             # Our side of the key exchange is finished: other messages may be sent again, starting with the
             # ones the reader thread had to hold back.
@@ -1486,3 +2094,17 @@ class SshTransport(threading.Thread):
 
             self._send_condition.notify_all()
         return
+
+    def _build_ext_info(self) -> bytes:
+        """
+            Builds the server's SSH_MSG_EXT_INFO (RFC 8308 section 2.3) with the 'server-sig-algs' extension
+            (section 3.1): the public key algorithms this server accepts for user authentication.
+
+            :returns: The message payload.
+        """
+        pkt = SshPacket(sshconstants.SSH_MSG_EXT_INFO)
+        pkt.add_uint32(1) # nr-extensions
+        pkt.add_string("server-sig-algs")
+        pkt.add_string(",".join(self.server_sig_algs))
+        rtnval = pkt.to_bytes()
+        return rtnval
