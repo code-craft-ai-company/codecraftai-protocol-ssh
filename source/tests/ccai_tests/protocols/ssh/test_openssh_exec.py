@@ -6,6 +6,7 @@
     Each test is written against the current client.  A test of something the client lacks is an expected failure
     whose docstring names the P1 item that closes it (w12-paramiko-plan.md).
 """
+import os
 import time
 import unittest
 
@@ -15,9 +16,31 @@ from ccai_tests.protocols.ssh.opensshfixture import ACCEPTED_ENV_PREFIX, OpenSsh
 INTERLEAVED_COMMAND = 'i=0; while [ $i -lt 2000 ]; do echo out$i; echo err$i >&2; i=$((i+1)); done'
 
 
+def login_shell_name() -> str:
+    """
+        The name of the current user's login shell: the shell the fixture's sshd starts for sessions.  Empty where
+        there is no password database (Windows).
+    """
+    rtnval = ""
+    try:
+        import pwd
+        rtnval = os.path.basename(pwd.getpwuid(os.getuid()).pw_shell)
+    except (ImportError, KeyError):
+        rtnval = ""
+    return rtnval
+
+
+def expected_failure_if(condition: bool):
+    """
+        unittest.expectedFailure when ``condition`` holds, otherwise the test unchanged.
+    """
+    rtnval = unittest.expectedFailure if condition else (lambda test_method: test_method)
+    return rtnval
+
+
 def numbered_lines(count: int, prefix: str = "", start: int = 0) -> str:
     """
-        The text 'seq' or INTERLEAVED_COMMAND prints: one numbered line per number.
+        The text 'seq -f %.0f' or INTERLEAVED_COMMAND prints: one numbered line per number.
     """
     rtnval = "".join("{}{}\n".format(prefix, number) for number in range(start, start + count))
     return rtnval
@@ -70,7 +93,7 @@ class TestOpenSshExec(OpenSshTestCase):
     def test_large_stdout_is_complete(self):
         # About 6.9 MB: many times the 1 MiB window the client grants, so it only arrives if the client keeps
         # giving the window back as it reads.
-        status, stdout, stderr = self.execute(self.client, "seq 1 1000000", inactivity_timeout=60)
+        status, stdout, stderr = self.execute(self.client, "seq -f %.0f 1 1000000", inactivity_timeout=60)
 
         self.assertEqual(status, 0)
         self.assertEqual(stderr, "")
@@ -91,7 +114,7 @@ class TestOpenSshExec(OpenSshTestCase):
 
     @bounded_by(120)
     def test_slow_reader_is_flow_controlled(self):
-        _, channel, _ = self.client.exec_command("seq 1 1000000")
+        _, channel, _ = self.client.exec_command("seq -f %.0f 1 1000000")
 
         # Nothing is read for a while: the server must stop at the window the client granted.
         wait_until(lambda: channel.local_window <= 0, 5)
@@ -283,7 +306,12 @@ class TestOpenSshPtyAndShell(OpenSshTestCase):
         self.assertEqual(channel.recv_exit_status(), 3)
         return
 
+    @expected_failure_if(login_shell_name() == "zsh")
     def test_interactive_session_through_the_agent(self):
+        """
+            P1 pty/shell: the interactive-session helper expects the shell to echo the command line first.  zsh's line
+            editor (the macOS login shell) redraws the line instead, so the helper fails there.
+        """
         agent = self.new_agent()
 
         with agent.open_session(interactive=True) as session:
