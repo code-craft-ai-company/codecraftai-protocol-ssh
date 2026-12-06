@@ -243,12 +243,22 @@ class TestProcessHandlerPty(ProcessTestCase):
         channel.send("echo SLEEPING$((1+1)); sleep 30\n")
         channel_read_until(channel, b"SLEEPING2")
         started = time.monotonic()
-        # The terminal turns ^C into SIGINT for the foreground job; the shell then reads the next line.
+        # The terminal turns ^C into SIGINT for the foreground job and echoes it as "^C".
         channel.send(b"\x03")
-        channel.send("echo AFTER$((3+3))\n")
-        output = channel_read_until(channel, b"AFTER6", timeout=20)
+        channel_read_until(channel, b"^C", timeout=20)
+        # The shell then reads the next line.  A line typed while the shell is still handling the interrupt may
+        # be discarded (seen with macOS bash), so it is sent again until the shell answers; an answer within the
+        # deadline proves 'sleep 30' was interrupted.
+        answered = False
+        while not answered and time.monotonic() - started < 20:
+            channel.send("echo AFTER$((3+3))\n")
+            try:
+                channel_read_until(channel, b"AFTER6", timeout=2)
+                answered = True
+            except TimeoutError:
+                answered = False
+        self.assertTrue(answered, "the shell did not answer after ^C")
         self.assertLess(time.monotonic() - started, 20)
-        self.assertIn(b"^C", output)
         channel.send("exit\n")
         self.wait_exit(channel)
         return
