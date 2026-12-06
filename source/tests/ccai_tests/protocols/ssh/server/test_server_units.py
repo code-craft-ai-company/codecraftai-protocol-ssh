@@ -1,13 +1,19 @@
 """
-    W12 S1 unit tests: ECDSA keys and public key blobs in sshkeys, server host key loading, the authorized_keys
-    helper, the server configuration and aspects, and the default-deny handler.
+    W12 S1/S2 unit tests: ECDSA keys and public key blobs in sshkeys, server host key loading, the authorized_keys
+    helper, the server configuration and aspects, and the default-deny handler.  S2: the session request parsers,
+    the port forward bind policy, the connect failure reasons, signal name mapping and terminal modes applied to a
+    real pseudo-terminal.
 """
 
 import base64
+import errno
 import os
+import signal
+import socket
 import shutil
 import struct
 import tempfile
+import types
 import unittest
 
 from cryptography.hazmat.primitives import serialization
@@ -29,9 +35,24 @@ from ccai.protocols.ssh.server import (
     SshServerAspects,
     SshServerConfig,
     SshServerHandler,
+    PTY_SUPPORTED,
+    SshExitSignal,
+    SshPtyRequest,
+    default_port_forward_bind_address,
     secrets_equal,
 )
+from ccai.protocols.ssh import sshconstants
 from ccai.protocols.ssh.server.sshauthorizedkeys import match_address_patterns
+from ccai.protocols.ssh.server.sshprocesshandler import apply_terminal_modes, ssh_signal_name, ssh_signal_number
+from ccai.protocols.ssh.server.sshserverforwarding import connect_failure_reason
+from ccai.protocols.ssh.server.sshserversession import (
+    parse_break_request,
+    parse_env_request,
+    parse_pty_request,
+    parse_signal_request,
+    parse_terminal_modes,
+    parse_window_change,
+)
 
 from ccai_tests.protocols.ssh.server.serverfixture import cached_key
 
@@ -217,10 +238,24 @@ class TestAuthorizedKeys(unittest.TestCase):
         entry = keys.add_line(_line(key, 'restrict,no-pty,from="10.0.0.0/8,127.0.0.1",expiry-time="29991231"'))
         self.assertIsNotNone(entry)
         self.assertEqual(entry.restrictions, frozenset(["restrict", "no-pty"]))
-        self.assertEqual(keys.check(key, "127.0.0.1"), SshAuthResult.SUCCESS)
-        self.assertEqual(keys.check(key, "10.2.3.4"), SshAuthResult.SUCCESS)
-        self.assertEqual(keys.check(key, "192.168.1.1"), SshAuthResult.DENIED)
-        self.assertEqual(keys.check(key, None), SshAuthResult.DENIED)
+        connection = types.SimpleNamespace(pending_restrictions=frozenset())
+        self.assertEqual(keys.check(key, "127.0.0.1", connection=connection), SshAuthResult.SUCCESS)
+        self.assertEqual(connection.pending_restrictions, frozenset(["restrict", "no-pty"]))
+        self.assertEqual(keys.check(key, "10.2.3.4", connection=connection), SshAuthResult.SUCCESS)
+        self.assertEqual(keys.check(key, "192.168.1.1", connection=connection), SshAuthResult.DENIED)
+        self.assertEqual(keys.check(key, None, connection=connection), SshAuthResult.DENIED)
+        return
+
+    def test_restricted_line_without_connection_is_refused(self):
+        # D2 (user, W12 S2): restrictions that cannot be enforced refuse the key instead of being dropped.
+        key = cached_key("ssh-ed25519/user")
+        plain = cached_key("ecdsa-sha2-nistp256/user")
+        keys = SshAuthorizedKeys()
+        keys.add_text("{}\n{}\n".format(_line(key, "no-port-forwarding"), _line(plain)))
+        with self.assertLogs("ccai.protocols.ssh.server", level="WARNING") as captured:
+            self.assertEqual(keys.check(key, "127.0.0.1"), SshAuthResult.DENIED)
+        self.assertIn("refused", "\n".join(captured.output))
+        self.assertEqual(keys.check(plain, "127.0.0.1"), SshAuthResult.SUCCESS)
         return
 
     def test_expired_key(self):
@@ -304,6 +339,8 @@ class TestServerConfig(unittest.TestCase):
                          (10, 10, 32768, 2 * 1024 * 1024, 6, False))
         aspects = SshServerAspects()
         self.assertEqual((aspects.auth_timeout, aspects.send_timeout, aspects.shutdown_timeout), (120.0, 300.0, 10.0))
+        self.assertEqual((config.max_environment_variables, config.max_remote_forwards), (128, 10))
+        self.assertEqual((aspects.connect_timeout, aspects.channel_open_timeout), (10.0, 30.0))
         return
 
     def test_invalid_values(self):
@@ -313,7 +350,13 @@ class TestServerConfig(unittest.TestCase):
             with self.subTest(options=options):
                 with self.assertRaises(SemanticError):
                     SshServerConfig(**options)
-        for options in ({"auth_timeout": 0}, {"send_timeout": -1}, {"shutdown_timeout": "x"}):
+        for options in ({"max_environment_variables": -1}, {"max_remote_forwards": 10001},
+                        {"max_remote_forwards": "2"}):
+            with self.subTest(options=options):
+                with self.assertRaises(SemanticError):
+                    SshServerConfig(**options)
+        for options in ({"auth_timeout": 0}, {"send_timeout": -1}, {"shutdown_timeout": "x"},
+                        {"connect_timeout": 0}, {"channel_open_timeout": -5}):
             with self.subTest(options=options):
                 with self.assertRaises(SemanticError):
                     SshServerAspects(**options)
@@ -345,6 +388,19 @@ class TestDefaultHandler(unittest.TestCase):
         self.assertFalse(handler.check_channel_exec_request(None, b"ls"))
         with self.assertRaises(NotImplementedError):
             handler.run_exec_request(None, b"ls")
+        pty = SshPtyRequest("xterm", 80, 24, 0, 0, {})
+        self.assertFalse(handler.check_channel_shell_request(None))
+        self.assertFalse(handler.check_channel_pty_request(None, pty))
+        self.assertFalse(handler.check_channel_window_change_request(None, 80, 24, 0, 0))
+        self.assertFalse(handler.check_channel_env_request(None, "LANG", "C"))
+        self.assertFalse(handler.check_channel_signal_request(None, "TERM"))
+        self.assertFalse(handler.check_channel_break_request(None, 100))
+        self.assertFalse(handler.check_channel_direct_tcpip_request(None, ("127.0.0.1", 22), ("127.0.0.1", 1)))
+        self.assertFalse(handler.check_port_forward_request("127.0.0.1", 0))
+        with self.assertRaises(NotImplementedError):
+            handler.run_shell_request(None)
+        self.assertEqual(handler.get_port_forward_bind_address("localhost"), "127.0.0.1")
+        self.assertIsNone(handler.get_port_forward_bind_address("192.0.2.1"))
         return
 
     def test_secrets_equal(self):
@@ -361,6 +417,154 @@ class TestDefaultHandler(unittest.TestCase):
         for key in (SshEd25519Key(), SshRSAKey(), SshECDSAKey()):
             with self.subTest(key=key.get_name()):
                 self.assertNotIn("PRIVATE", repr(key))
+        return
+
+
+def _packet(*values) -> SshPacket:
+    """
+        A request body to parse: ints are uint32, str and bytes are SSH strings.
+    """
+    pkt = SshPacket()
+    for value in values:
+        if isinstance(value, int):
+            pkt.add_uint32(value)
+        else:
+            pkt.add_string(value)
+    rtnval = SshPacket(payload=bytes(pkt.payload))
+    return rtnval
+
+
+def _modes(*pairs, end: bool = True) -> bytes:
+    rtnval = b"".join(bytes([opcode]) + struct.pack(">I", value) for opcode, value in pairs)
+    if end:
+        rtnval += b"\x00"
+    return rtnval
+
+
+class TestSessionParsers(unittest.TestCase):
+
+    def test_terminal_modes(self):
+        self.assertEqual(parse_terminal_modes(b""), {})
+        self.assertEqual(parse_terminal_modes(_modes((53, 1), (1, 3))), {53: 1, 1: 3})
+        # TTY_OP_END is optional; an opcode of 160 or more ends the parsing.
+        self.assertEqual(parse_terminal_modes(_modes((53, 0), end=False)), {53: 0})
+        self.assertEqual(parse_terminal_modes(_modes((53, 0), end=False) + b"\xa0\x01"), {53: 0})
+        self.assertEqual(parse_terminal_modes(_modes((53, 0)) + b"garbage"), {53: 0})
+        self.assertIsNone(parse_terminal_modes(b"\x35\x00\x00"))
+        self.assertIsNone(parse_terminal_modes(_modes((53, 0), end=False) * 1000))
+        return
+
+    def test_pty_request(self):
+        pty = parse_pty_request(_packet("xterm", 80, 24, 640, 480, _modes((53, 0))))
+        self.assertEqual(pty, SshPtyRequest("xterm", 80, 24, 640, 480, {53: 0}))
+        self.assertEqual(parse_pty_request(_packet("", 0, 0, 0, 0, b"")).term, "")
+        for values in (("xterm", 0x10000, 24, 0, 0, b""), ("xterm", 80, 24, 0, 0xFFFFFFFF, b""),
+                       ("x" * 257, 80, 24, 0, 0, b""), ("a b", 80, 24, 0, 0, b""), (b"\xff", 80, 24, 0, 0, b""),
+                       ("xterm", 80, 24, 0, 0, b"\x35")):
+            with self.subTest(values=values[:2]):
+                self.assertIsNone(parse_pty_request(_packet(*values)))
+        with self.assertRaises(Exception):
+            parse_pty_request(_packet("xterm", 80, 24, 0, 0, b"", 1))
+        with self.assertRaises(Exception):
+            parse_pty_request(_packet("xterm", 80, 24))
+        return
+
+    def test_window_change(self):
+        self.assertEqual(parse_window_change(_packet(1, 2, 3, 4)), (1, 2, 3, 4))
+        self.assertIsNone(parse_window_change(_packet(0x10000, 2, 3, 4)))
+        with self.assertRaises(Exception):
+            parse_window_change(_packet(1, 2, 3, 4, 5))
+        with self.assertRaises(Exception):
+            parse_window_change(_packet(1, 2, 3))
+        return
+
+    def test_env_request(self):
+        self.assertEqual(parse_env_request(_packet("LC_ALL", "C.UTF-8")), ("LC_ALL", "C.UTF-8"))
+        self.assertEqual(parse_env_request(_packet("_x1", "")), ("_x1", ""))
+        for name, value in (("1X", "v"), ("A=B", "v"), ("", "v"), ("N" * 257, "v"), ("OK", "a\x00b"),
+                            ("OK", "v" * (32 * 1024 + 1)), ("OK", b"\xc3")):
+            with self.subTest(name=name[:10]):
+                self.assertIsNone(parse_env_request(_packet(name, value)))
+        with self.assertRaises(Exception):
+            parse_env_request(_packet("A", "b", "c"))
+        return
+
+    def test_signal_request(self):
+        for name in ("TERM", "KILL", "USR2", "INFO@example.org", "WINCH@openssh.com"):
+            self.assertEqual(parse_signal_request(_packet(name)), name)
+        for name in ("SIGTERM", "term", "", "WINCH", "x" * 65, "a@", "@b", "a b@c"):
+            with self.subTest(name=name[:10]):
+                self.assertIsNone(parse_signal_request(_packet(name)))
+        with self.assertRaises(Exception):
+            parse_signal_request(_packet("TERM", 1))
+        return
+
+    def test_break_request(self):
+        self.assertEqual(parse_break_request(_packet(0)), 0)
+        self.assertEqual(parse_break_request(_packet(500)), 500)
+        self.assertEqual(parse_break_request(_packet(0xFFFFFFFF)), 3000)
+        with self.assertRaises(Exception):
+            parse_break_request(_packet(1, 2))
+        return
+
+    def test_exit_signal_defaults(self):
+        self.assertEqual(SshExitSignal("TERM"), SshExitSignal("TERM", False, "", ""))
+        return
+
+
+class TestForwardingHelpers(unittest.TestCase):
+
+    def test_default_bind_policy(self):
+        for address in ("", "0.0.0.0", "::", "*", "localhost", "LOCALHOST", "127.0.0.1"):
+            with self.subTest(address=address):
+                self.assertEqual(default_port_forward_bind_address(address), "127.0.0.1")
+        self.assertEqual(default_port_forward_bind_address("127.0.0.2"), "127.0.0.2")
+        self.assertEqual(default_port_forward_bind_address("::1"), "::1")
+        for address in ("192.0.2.1", "10.0.0.1", "2001:db8::1", "example.com", "localhost.example.com"):
+            with self.subTest(address=address):
+                self.assertIsNone(default_port_forward_bind_address(address))
+        return
+
+    def test_connect_failure_reasons(self):
+        self.assertEqual(connect_failure_reason(socket.timeout())[0], sshconstants.SSH_OPEN_CONNECT_FAILED)
+        self.assertEqual(connect_failure_reason(socket.gaierror(-2, "x"))[0], sshconstants.SSH_OPEN_CONNECT_FAILED)
+        refused = connect_failure_reason(ConnectionRefusedError(errno.ECONNREFUSED, "Connection refused"))
+        self.assertEqual(refused, (sshconstants.SSH_OPEN_CONNECT_FAILED, "Connection refused"))
+        self.assertEqual(connect_failure_reason(OSError(errno.EMFILE, "Too many open files"))[0],
+                         sshconstants.SSH_OPEN_RESOURCE_SHORTAGE)
+        self.assertEqual(connect_failure_reason(ValueError("odd"))[0], sshconstants.SSH_OPEN_CONNECT_FAILED)
+        return
+
+
+class TestProcessHandlerHelpers(unittest.TestCase):
+
+    def test_signal_names(self):
+        self.assertEqual(ssh_signal_number("TERM"), int(signal.SIGTERM))
+        self.assertIsNone(ssh_signal_number("SIGTERM"))
+        self.assertIsNone(ssh_signal_number("WINCH@openssh.com"))
+        self.assertEqual(ssh_signal_name(int(signal.SIGTERM)), "TERM")
+        if hasattr(signal, "SIGWINCH"):
+            self.assertEqual(ssh_signal_name(int(signal.SIGWINCH)), "SIG@openssh.com")
+        return
+
+    @unittest.skipIf(not PTY_SUPPORTED, "Pseudo-terminals are POSIX only.")
+    def test_terminal_modes_on_a_pty(self):
+        import pty
+        import termios
+        master, slave = pty.openpty()
+        try:
+            apply_terminal_modes(slave, {sshconstants.ECHO: 0, sshconstants.ICANON: 1, sshconstants.VINTR: 2,
+                                         sshconstants.VQUIT: 255, 200: 1, sshconstants.TTY_OP_ISPEED: 9600})
+            attributes = termios.tcgetattr(slave)
+            self.assertEqual(attributes[3] & termios.ECHO, 0)
+            self.assertNotEqual(attributes[3] & termios.ICANON, 0)
+            vintr = attributes[6][termios.VINTR]
+            self.assertEqual(vintr if isinstance(vintr, int) else vintr[0], 2)
+            apply_terminal_modes(slave, {sshconstants.ECHO: 1})
+            self.assertNotEqual(termios.tcgetattr(slave)[3] & termios.ECHO, 0)
+        finally:
+            os.close(master)
+            os.close(slave)
         return
 
 

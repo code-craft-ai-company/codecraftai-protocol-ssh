@@ -1,7 +1,10 @@
 """
-    W12 S1 matrix (a): our SshClient against our SshServer.  Every key exchange method with every host key type,
-    the three authentication methods (success and failure), exec with exit statuses, large output and stdin,
-    re-keying from either side, the server's limits and timeouts, and a shutdown that ends every thread.
+    W12 S1/S2 matrix (a): our SshClient against our SshServer.  Every key exchange method with every host key
+    type, the three authentication methods (success and failure), exec with exit statuses, large output and stdin,
+    re-keying from either side, the server's limits and timeouts, and a shutdown that ends every thread.  S2: the
+    session requests (pty-req, shell, window-change, env, signal, exit-signal) through the raw channel API with a
+    handler written in Python, and the authorized_keys restrictions the server enforces.  The process handler and
+    forwarding have their own modules (test_server_process.py, test_server_forwarding.py).
 """
 
 import threading
@@ -30,6 +33,8 @@ from ccai_tests.protocols.ssh.server.serverfixture import (
     USERNAME,
     SshServerTestCase,
     cached_key,
+    channel_read_all,
+    channel_read_until,
     pattern_bytes,
 )
 
@@ -549,6 +554,165 @@ class TestServerLifecycle(SshServerTestCase):
         def factory():
             return FixtureHandler(settings)
         return factory
+
+
+class TestOwnClientSession(SshServerTestCase):
+    """
+        Session requests with the fixture handler's Python shell (no process runs).
+    """
+
+    def wait_exit(self, channel, timeout: float = 20):
+        self.assertTrue(wait_until(channel.exit_status_ready, timeout), "no exit status")
+        return
+
+    def test_pty_shell_and_window_change(self):
+        self.settings.allow_pty = True
+        self.settings.allow_shell = True
+        server = self.start_server()
+        client = self.connect_client(server)
+        channel = client.invoke_shell(term="xterm-256color", width=120, height=50)
+        self.track(channel.close)
+        channel_read_until(channel, b"$ ")
+        channel.send("size\r")
+        self.assertIn(b"120 50 0 0", channel_read_until(channel, b"120 50 0 0"))
+        channel.resize_pty(90, 30, 720, 480)
+        channel.send("size\r")
+        self.assertIn(b"90 30 720 480", channel_read_until(channel, b"90 30 720 480"))
+        channel.send("exit 4\r")
+        self.wait_exit(channel)
+        self.assertEqual(channel.recv_exit_status(), 4)
+        pty = self.settings.calls_named("pty")[0]
+        self.assertEqual((pty.term, pty.width, pty.height), ("xterm-256color", 120, 50))
+        self.assertEqual(self.settings.calls_named("window-change"), [(90, 30, 720, 480)])
+        return
+
+    def test_shell_without_a_pty(self):
+        self.settings.allow_shell = True
+        server = self.start_server()
+        client = self.connect_client(server)
+        channel = client.connection.open_channel("session", timeout=20)
+        self.track(channel.close)
+        channel.request_shell()
+        channel.send("size\necho hi\n")
+        channel.shutdown_write()
+        self.assertEqual(channel_read_all(channel), b"$ no-pty\n$ hi\n$ ")
+        self.wait_exit(channel)
+        self.assertEqual(channel.recv_exit_status(), 0)
+        return
+
+    def test_pty_and_shell_are_refused_by_default(self):
+        server = self.start_server()
+        client = self.connect_client(server)
+        with self.assertRaises(ConnectionError):
+            client.connection.open_channel("session", timeout=20).request_pty()
+        with self.assertRaises(ConnectionError):
+            client.connection.open_channel("session", timeout=20).request_shell()
+        self.assertEqual(len(self.settings.calls_named("pty")), 1)
+        self.assertEqual(len(self.settings.calls_named("shell")), 1)
+        return
+
+    def test_environment_variables_the_handler_accepts(self):
+        self.settings.allow_env = ("CCAI_ONE",)
+        server = self.start_server()
+        client = self.connect_client(server)
+        for name, expected in (("CCAI_ONE", b"first\n"), ("CCAI_TWO", b"\n")):
+            with self.subTest(name=name):
+                channel = client.connection.open_channel("session", timeout=20)
+                self.track(channel.close)
+                channel.update_environment({"CCAI_ONE": "first", "CCAI_TWO": "second"})
+                channel.request_exec("env {}".format(name))
+                self.assertEqual(channel_read_all(channel), expected)
+        self.assertEqual(self.settings.calls_named("env"), ["CCAI_ONE", "CCAI_TWO"] * 2)
+        return
+
+    def test_signal_is_delivered_and_exit_signal_reported(self):
+        self.settings.allow_signals = True
+        server = self.start_server()
+        client = self.connect_client(server)
+        _, channel, _ = client.exec_command("wait-signal")
+        channel.send_signal("USR1")
+        self.wait_exit(channel)
+        self.assertEqual((channel.exit_signal, channel.exit_signal_core_dumped, channel.exit_signal_message),
+                         ("USR1", True, "killed by USR1"))
+        self.assertEqual(channel.recv_exit_status(), -1)
+        return
+
+    def test_signal_refused_by_default(self):
+        server = self.start_server()
+        client = self.connect_client(server)
+        _, channel, _ = client.exec_command("sleep 1")
+        channel.send_signal("TERM")
+        self.wait_exit(channel)
+        self.assertEqual((channel.exit_signal, channel.recv_exit_status()), (None, 0))
+        self.assertEqual(self.settings.calls_named("signal"), ["TERM"])
+        return
+
+    def test_exit_signal_fields(self):
+        server = self.start_server()
+        client = self.connect_client(server)
+        _, channel, _ = client.exec_command("exit-signal SEGV")
+        self.wait_exit(channel)
+        self.assertEqual((channel.exit_signal, channel.exit_signal_core_dumped, channel.exit_signal_message),
+                         ("SEGV", True, "fixture signal"))
+        return
+
+
+class TestAuthorizedKeyRestrictions(SshServerTestCase):
+    """
+        The authorized_keys restrictions the server enforces itself once a handler allows the feature.
+    """
+
+    def connect_with_options(self, server, options: str, label: str):
+        from ccai_tests.protocols.ssh.server.serverfixture import _b64
+        key = cached_key(label)
+        self.settings.authorized_keys.add_line("{} {} {} restricted".format(options, key.get_name(),
+                                                                           _b64(key.as_bytes())))
+        rtnval = self.connect_client(server, pkey=key)
+        return rtnval
+
+    def test_no_pty_refuses_the_pty(self):
+        self.settings.allow_pty = True
+        server = self.start_server()
+        client = self.connect_with_options(server, "no-pty", "ssh-ed25519/no-pty")
+        with self.assertRaises(ConnectionError):
+            client.connection.open_channel("session", timeout=20).request_pty()
+        # The handler is not asked.
+        self.assertEqual(self.settings.calls_named("pty"), [])
+        self.assertEqual(server.connections[0].restrictions, frozenset({"no-pty"}))
+        return
+
+    def test_no_port_forwarding_refuses_both_kinds(self):
+        self.settings.allow_direct = "any"
+        self.settings.allow_forward = True
+        server = self.start_server()
+        client = self.connect_with_options(server, "no-port-forwarding", "ssh-ed25519/no-forward")
+        with self.assertRaises(ConnectionError) as raised:
+            client.connection.open_channel("direct-tcpip", (LOOPBACK, server.port), (LOOPBACK, 1), timeout=20)
+        self.assertIn("ADMINISTRATIVELY_PROHIBITED", str(raised.exception))
+        self.assertEqual(self.settings.calls_named("direct-tcpip"), [])
+        return
+
+    def test_restrict_implies_every_restriction(self):
+        self.settings.allow_pty = True
+        self.settings.allow_direct = "any"
+        server = self.start_server()
+        client = self.connect_with_options(server, "restrict", "ssh-ed25519/restrict")
+        with self.assertRaises(ConnectionError):
+            client.connection.open_channel("session", timeout=20).request_pty()
+        with self.assertRaises(ConnectionError):
+            client.connection.open_channel("direct-tcpip", (LOOPBACK, server.port), (LOOPBACK, 1), timeout=20)
+        self.assertEqual(self.execute(client, "echo exec-still-works"), (0, "exec-still-works\n", ""))
+        return
+
+    def test_unrestricted_key_keeps_the_features(self):
+        self.settings.allow_pty = True
+        server = self.start_server()
+        client = self.connect_client(server)
+        channel = client.connection.open_channel("session", timeout=20)
+        self.track(channel.close)
+        channel.request_pty()
+        self.assertEqual(server.connections[0].restrictions, frozenset())
+        return
 
 
 if __name__ == "__main__":

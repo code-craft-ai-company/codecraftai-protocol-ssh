@@ -1,31 +1,47 @@
 """
-    W12 S1 matrix (b): the OpenSSH ``ssh`` client against our SshServer.  Every key exchange method and host key
-    algorithm both sides support, publickey logins with each user key type, exec (status, stdout, stderr, stdin,
-    large output, re-keying), keepalives, and password and keyboard-interactive logins through SSH_ASKPASS.
+    W12 S1/S2 matrix (b): the OpenSSH ``ssh`` client against our SshServer.  Every key exchange method and host
+    key algorithm both sides support, publickey logins with each user key type, exec (status, stdout, stderr,
+    stdin, large output, re-keying), keepalives, and password and keyboard-interactive logins through SSH_ASKPASS.
+    S2: interactive shells with ``-tt`` and the built-in process handler, window changes (ssh under a local
+    pseudo-terminal), ^C and exit signals, SetEnv, local forwards (``-L``, ``-N``), remote forwards (``-R``,
+    including ``-R 0`` with an allocated port) and ``-J`` through our server as the jump host.
 
     ``ssh`` runs as a bounded subprocess with an empty config file, generated keys and a known_hosts file in a
     private temporary directory; it never reads ~/.ssh.
 """
 
 import os
+import select
+import signal
+import struct
+import subprocess
+import time
 import unittest
+
+from ccai_tests.protocols.ssh.opensshfixture import LoopbackEchoServer, wait_until
 
 from ccai_tests.protocols.ssh.opensshfixture import find_openssh_tool, run_tool
 from ccai_tests.protocols.ssh.server.serverfixture import (
     HOST_KEY_ALGORITHMS,
     HOST_KEY_LABELS,
     KBD_ANSWERS,
+    LOOPBACK,
     NEW_PASSWORD,
     PASSWORD,
     SERVER_KEX_ALGORITHMS,
     USERNAME,
     OpenSshClientRunner,
     SshServerTestCase,
+    _b64,
     cached_key,
     find_ssh,
+    free_port,
     pattern_bytes,
+    port_is_closed,
+    recv_exactly,
     ssh_query,
 )
+from ccai.protocols.ssh.sshhostkeys import format_known_hosts_name
 
 SSH_PATH = find_ssh()
 SSH_KEYGEN_PATH = find_openssh_tool("ssh-keygen", None)
@@ -305,6 +321,373 @@ class TestOpenSshExec(OpenSshClientTestCase):
         completed = self.run_ssh(server, "echo nopty", options=["-tt"], log_level="INFO")
         self.assertIn(b"PTY allocation request failed", completed.stderr)
         self.assertEqual(completed.returncode, 255)
+        return
+
+
+class OpenSshS2TestCase(OpenSshClientTestCase):
+    """
+        Helpers for long-running ssh processes (forwards) and ssh under a local pseudo-terminal.
+    """
+
+    def ssh_arguments(self, server, options=(), log_level: str = "ERROR", tty: str = "-T"):
+        """
+            The fixture's ssh command line without the destination and command.
+        """
+        self.runner.write_known_hosts(server)
+        rtnval = [SSH_PATH, "-F", self.runner.config_path, "-p", str(server.port),
+                  "-o", "UserKnownHostsFile={}".format(self.runner.known_hosts_path),
+                  "-o", "GlobalKnownHostsFile={}".format(os.devnull), "-o", "StrictHostKeyChecking=yes",
+                  "-o", "LogLevel={}".format(log_level), "-o", "ConnectTimeout=10", "-o", "BatchMode=yes",
+                  "-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none", "-o", "ControlMaster=no",
+                  "-i", self.user_key, tty]
+        rtnval.extend(options)
+        return rtnval
+
+    def ssh_env(self):
+        rtnval = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": self.workdir, "TERM": "xterm"}
+        return rtnval
+
+    def start_ssh(self, arguments) -> subprocess.Popen:
+        """
+            Starts ssh in the background with its stderr in a file; it is ended at the end of the test.
+        """
+        stderr_path = os.path.join(self.workdir, "ssh-stderr-{}".format(len(os.listdir(self.workdir))))
+        stderr_file = open(stderr_path, "wb")
+        self.track(stderr_file.close)
+        process = subprocess.Popen(arguments, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                   stderr=stderr_file, env=self.ssh_env(), start_new_session=True)
+        process.stderr_path = stderr_path
+        self.track(lambda: self.stop_process(process))
+        return process
+
+    @staticmethod
+    def stop_process(process: subprocess.Popen):
+        if process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(10)
+        return
+
+    @staticmethod
+    def read_stderr(process) -> str:
+        with open(process.stderr_path, "rb") as stderr_file:
+            rtnval = stderr_file.read().decode("utf-8", errors="replace")
+        return rtnval
+
+    def wait_listening(self, port: int, process: subprocess.Popen, timeout: float = 20):
+        listening = wait_until(lambda: not port_is_closed(port) or process.poll() is not None, timeout)
+        self.assertTrue(listening and process.poll() is None,
+                        "ssh did not listen on {}: {}".format(port, self.read_stderr(process)[-600:]))
+        return
+
+    @staticmethod
+    def echo_through(port: int, payload: bytes) -> bytes:
+        with socket_connection(port) as forwarded:
+            forwarded.sendall(payload)
+            rtnval = recv_exactly(forwarded, len(payload))
+        return rtnval
+
+    def wait_connection_threads_end(self, server, timeout: float = 15):
+        ended = wait_until(lambda: all(len(connection.threads()) == 0 for connection in server.connections) and
+                           len(server.connections) == 0, timeout)
+        self.assertTrue(ended, [connection.threads() for connection in server.connections])
+        return
+
+
+def socket_connection(port: int):
+    import socket
+    rtnval = socket.create_connection((LOOPBACK, port), timeout=20)
+    return rtnval
+
+
+class LocalPty:
+    """
+        A local pseudo-terminal for running ssh as if a user typed into it.
+    """
+
+    def __init__(self, rows: int, columns: int):
+        import pty
+        self.master, self.slave = pty.openpty()
+        self.resize(rows, columns)
+        return
+
+    def resize(self, rows: int, columns: int):
+        import fcntl
+        import termios
+        fcntl.ioctl(self.slave if self.slave is not None else self.master, termios.TIOCSWINSZ,
+                    struct.pack("HHHH", rows, columns, 0, 0))
+        return
+
+    def spawn(self, arguments, env) -> subprocess.Popen:
+        process = subprocess.Popen(arguments, stdin=self.slave, stdout=self.slave, stderr=self.slave, env=env,
+                                   start_new_session=True)
+        os.close(self.slave)
+        self.slave = None
+        return process
+
+    def read_until(self, marker: bytes, timeout: float = 20) -> bytes:
+        data = bytearray()
+        deadline = time.monotonic() + timeout
+        while marker not in data:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("{!r} not seen; got {!r}".format(marker, bytes(data[-400:])))
+            ready, _, _ = select.select([self.master], [], [], min(remaining, 1.0))
+            if ready:
+                try:
+                    chunk = os.read(self.master, 65536)
+                except OSError:
+                    chunk = b""
+                if len(chunk) == 0:
+                    raise EOFError("ssh ended before {!r}; got {!r}".format(marker, bytes(data[-400:])))
+                data.extend(chunk)
+        rtnval = bytes(data)
+        return rtnval
+
+    def write(self, data: bytes):
+        os.write(self.master, data)
+        return
+
+    def drain_until_exit(self, process: subprocess.Popen, timeout: float = 20) -> int:
+        """
+            Reads (and discards) the terminal's output until ``process`` exits, so it never blocks writing to it.
+
+            :returns: The exit code.
+        """
+        deadline = time.monotonic() + timeout
+        while process.poll() is None and time.monotonic() < deadline:
+            ready, _, _ = select.select([self.master], [], [], 0.2)
+            if ready:
+                try:
+                    os.read(self.master, 65536)
+                except OSError:
+                    # The terminal hung up (ssh closed it); wait for the exit.
+                    break
+        rtnval = process.wait(max(1.0, deadline - time.monotonic()))
+        return rtnval
+
+    def close(self):
+        for fd in (self.master, self.slave):
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+        self.master = None
+        self.slave = None
+        return
+
+
+class TestOpenSshInteractive(OpenSshS2TestCase):
+    """
+        The built-in process handler (real processes) driven by ssh.
+    """
+
+    def test_tty_shell_over_a_pipe(self):
+        server = self.start_process_server()
+        completed = self.run_ssh(server, "", options=["-tt"], input_data=b"stty size; echo MARK$((6*7)); exit 5\n")
+        self.assertEqual(completed.returncode, 5, completed.stderr[-600:])
+        self.assertIn(b"MARK42", completed.stdout)
+        # Without a local terminal ssh asks for a 0x0 terminal.
+        self.assertIn(b"0 0\r\n", completed.stdout)
+        return
+
+    def test_shell_without_a_tty(self):
+        server = self.start_process_server()
+        completed = self.run_ssh(server, "", input_data=b"echo no-tty; [ -t 0 ] || echo really; exit 2\n")
+        self.assert_ran(completed, 2, b"no-tty\nreally\n", stderr=None)
+        return
+
+    def test_exec_with_tty_terminal_size_and_window_change(self):
+        server = self.start_process_server()
+        local = LocalPty(40, 100)
+        self.track(local.close)
+        arguments = self.ssh_arguments(server, tty="-tt") + ["{}@{}".format(USERNAME, LOOPBACK),
+                                                             "stty size; echo READY$((1+1)); read line; stty size; "
+                                                             "echo END$((2+2)); read line; exit 7"]
+        process = local.spawn(arguments, self.ssh_env())
+        self.track(lambda: self.stop_process(process))
+        self.assertIn(b"40 100", local.read_until(b"READY2"))
+
+        local.resize(30, 90)
+        process.send_signal(signal.SIGWINCH)
+
+        ptys = []
+
+        def resized():
+            channels = [channel for connection in server.connections if connection.connection_layer is not None
+                        for channel in list(connection.connection_layer.channels.values())]
+            ptys[:] = [channel.pty for channel in channels if channel.pty is not None]
+            return any((pty.height, pty.width) == (30, 90) for pty in ptys)
+
+        self.assertTrue(wait_until(resized, 10), "no window-change reached the server")
+        # ssh sent the local terminal's modes (RFC 4254 section 8), for example ECHO (53) on.
+        self.assertEqual(ptys[0].modes.get(53), 1)
+        self.assertGreater(len(ptys[0].modes), 10)
+        local.write(b"\r")
+        # The command waits for one more line after END4, so ssh is still running while it is read.
+        self.assertIn(b"30 90", local.read_until(b"END4"))
+        local.write(b"\r")
+        self.assertEqual(local.drain_until_exit(process), 7)
+        return
+
+    def test_ctrl_c_through_the_tty_ends_the_command_with_exit_signal(self):
+        server = self.start_process_server()
+        local = LocalPty(24, 80)
+        self.track(local.close)
+        arguments = self.ssh_arguments(server, tty="-tt") + [
+            "{}@{}".format(USERNAME, LOOPBACK), "echo SLEEPING$((1+1)); exec sleep 60"]
+        process = local.spawn(arguments, self.ssh_env())
+        self.track(lambda: self.stop_process(process))
+        local.read_until(b"SLEEPING2")
+        started = time.monotonic()
+        # ^C is plain channel data: the server's terminal turns it into SIGINT (no signal request is sent).
+        local.write(b"\x03")
+        # ssh reports a signal death as status 255; the server sent exit-signal INT (what ssh prints of it is not
+        # checked: the pseudo-terminal's last output can be lost when ssh exits).
+        self.assertEqual(local.drain_until_exit(process), 255)
+        self.assertLess(time.monotonic() - started, 20)
+        self.assertTrue(wait_until(lambda: len(self.settings.calls_named("program-result")) == 1, 10))
+        self.assertEqual(self.settings.calls_named("program-result")[0].signal_name, "INT")
+        return
+
+    def test_exit_signal_is_received(self):
+        server = self.start_process_server()
+        completed = self.run_ssh(server, "kill -TERM $$", options=["-v"], log_level="DEBUG")
+        self.assertEqual(completed.returncode, 255)
+        self.assertIn(b"rtype exit-signal", completed.stderr)
+        return
+
+    def test_set_env_is_allow_listed(self):
+        server = self.start_process_server(environment_allowlist=("CCAI_TEST_*",))
+        completed = self.run_ssh(server, 'printf "%s|%s" "$CCAI_TEST_VALUE" "${CCAI_OTHER-unset}"',
+                                 options=["-o", "SetEnv=CCAI_TEST_VALUE=from-ssh CCAI_OTHER=refused"])
+        self.assert_ran(completed, 0, b"from-ssh|unset")
+        return
+
+    def test_pty_and_shell_through_the_python_handler(self):
+        self.settings.allow_pty = True
+        self.settings.allow_shell = True
+        server = self.start_server()
+        completed = self.run_ssh(server, "", options=["-tt"], input_data=b"size\nexit 9\n", env={"TERM": "xterm"})
+        self.assertEqual(completed.returncode, 9, completed.stderr[-600:])
+        self.assertIn(b"0 0 0 0", completed.stdout)
+        pty = self.settings.calls_named("pty")[0]
+        # Without a local terminal ssh sends no terminal modes (see the window-change test for them).
+        self.assertEqual((pty.term, pty.modes), ("xterm", {}))
+        return
+
+
+class TestOpenSshForwarding(OpenSshS2TestCase):
+
+    def setUp(self):
+        super().setUp()
+        self.echo = LoopbackEchoServer()
+        self.track(self.echo.close)
+        return
+
+    def test_local_forward_with_forward_only_session(self):
+        self.settings.allow_direct = [(LOOPBACK, self.echo.port)]
+        server = self.start_server()
+        local_port = free_port()
+        process = self.start_ssh(self.ssh_arguments(server, ["-N", "-o", "ExitOnForwardFailure=yes", "-L",
+                                                             "{}:{}:{}".format(local_port, LOOPBACK,
+                                                                               self.echo.port)])
+                                 + ["{}@{}".format(USERNAME, LOOPBACK)])
+        self.wait_listening(local_port, process)
+        for index in range(3):
+            payload = pattern_bytes(512 * 1024, seed=index)
+            self.assertEqual(self.echo_through(local_port, payload), payload)
+        # -N opens no session.
+        self.assertEqual(self.settings.calls_named("channel-open"), [])
+        self.stop_process(process)
+        self.wait_connection_threads_end(server)
+        return
+
+    def test_local_forward_to_an_unapproved_destination(self):
+        self.settings.allow_direct = [(LOOPBACK, self.echo.port)]
+        server = self.start_server()
+        local_port = free_port()
+        process = self.start_ssh(self.ssh_arguments(server, ["-N", "-L", "{}:{}:{}".format(local_port, LOOPBACK,
+                                                                                         free_port())],
+                                                    log_level="INFO")
+                                 + ["{}@{}".format(USERNAME, LOOPBACK)])
+        self.wait_listening(local_port, process)
+        with socket_connection(local_port) as forwarded:
+            self.assertEqual(forwarded.recv(10), b"")
+        self.assertTrue(wait_until(lambda: "administratively prohibited" in self.read_stderr(process), 10),
+                        self.read_stderr(process))
+        return
+
+    def test_remote_forward_with_an_allocated_port(self):
+        self.settings.allow_forward = True
+        server = self.start_server()
+        process = self.start_ssh(self.ssh_arguments(server, ["-N", "-o", "ExitOnForwardFailure=yes", "-R",
+                                                             "0:{}:{}".format(LOOPBACK, self.echo.port)],
+                                                    log_level="INFO")
+                                 + ["{}@{}".format(USERNAME, LOOPBACK)])
+        self.assertTrue(wait_until(lambda: len(server.connections) > 0 and
+                                   len(server.connections[0].port_forwards()) == 1, 20), self.read_stderr(process))
+        _, port = server.connections[0].port_forwards()[0]
+        self.assertTrue(wait_until(lambda: "Allocated port {}".format(port) in self.read_stderr(process), 10))
+        payload = pattern_bytes(3 * 1024 * 1024, seed=21)
+        self.assertEqual(self.echo_through(port, payload), payload)
+        # ssh sent "localhost", the default bind address; the default policy listens on loopback.
+        self.assertEqual(self.settings.calls_named("tcpip-forward"), [("localhost", 0)])
+        self.stop_process(process)
+        self.wait_connection_threads_end(server)
+        self.assertTrue(port_is_closed(port))
+        return
+
+    def test_remote_forward_with_an_explicit_port(self):
+        self.settings.allow_forward = True
+        server = self.start_server()
+        port = free_port()
+        process = self.start_ssh(self.ssh_arguments(server, ["-N", "-o", "ExitOnForwardFailure=yes", "-R",
+                                                             "{}:{}:{}:{}".format(LOOPBACK, port, LOOPBACK,
+                                                                                  self.echo.port)])
+                                 + ["{}@{}".format(USERNAME, LOOPBACK)])
+        self.wait_listening(port, process)
+        self.assertEqual(self.echo_through(port, b"remote forward"), b"remote forward")
+        self.stop_process(process)
+        self.assertTrue(wait_until(lambda: port_is_closed(port), 10))
+        return
+
+    def test_remote_forward_refused_without_approval(self):
+        server = self.start_server()
+        completed = self.run_ssh(server, "echo unreachable", options=["-o", "ExitOnForwardFailure=yes", "-R",
+                                                                       "0:{}:{}".format(LOOPBACK, self.echo.port)])
+        self.assertEqual(completed.returncode, 255)
+        self.assertIn(b"remote port forwarding failed", completed.stderr)
+        return
+
+    def test_jump_host(self):
+        target = self.start_server()
+        self.settings.allow_direct = [(LOOPBACK, target.port)]
+        jump = self.start_server()
+        # -J runs a second ssh for the jump that reads only the config file, so everything goes there.
+        known_hosts = os.path.join(self.workdir, "known_hosts_jump")
+        with open(known_hosts, "w", encoding="ascii") as known_hosts_file:
+            for server in (jump, target):
+                for key in server.host_keys:
+                    known_hosts_file.write("{} {} {}\n".format(format_known_hosts_name(LOOPBACK, server.port),
+                                                               key.get_name(), _b64(key.as_bytes())))
+        config_path = os.path.join(self.workdir, "ssh_config_jump")
+        with open(config_path, "w", encoding="ascii") as config_file:
+            config_file.write("\n".join([
+                "Host {}".format(LOOPBACK), "  User {}".format(USERNAME), "  IdentityFile {}".format(self.user_key),
+                "  IdentitiesOnly yes", "  IdentityAgent none", "  BatchMode yes", "  StrictHostKeyChecking yes",
+                "  UserKnownHostsFile {}".format(known_hosts), "  GlobalKnownHostsFile {}".format(os.devnull),
+                "  LogLevel ERROR", "  ControlMaster no", ""]))
+        completed = subprocess.run([SSH_PATH, "-F", config_path, "-J", "{}@{}:{}".format(USERNAME, LOOPBACK, jump.port),
+                                    "-p", str(target.port), LOOPBACK, "echo through-the-jump"],
+                                   stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                   env=self.ssh_env(), timeout=60, check=False, start_new_session=True)
+        self.assert_ran(completed, 0, b"through-the-jump\n", stderr=None)
+        self.assertEqual(self.settings.calls_named("direct-tcpip")[0][0], (LOOPBACK, target.port))
         return
 
 

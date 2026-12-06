@@ -529,6 +529,47 @@ class SshChannel(threading.Thread):
         
         self._send_request("window-change", want_reply=False, data=data.payload)
 
+    def set_environment_variable(self, name: str, value: Union[str, bytes]):
+        """
+            Asks the peer to set an environment variable for the program this channel will start (RFC 4254 section
+            6.4).  Send it before the exec, shell or subsystem request.  Like paramiko's method of the same name it
+            does not wait for an answer: servers accept only the variables they are configured for (sshd's
+            ``AcceptEnv``) and silently ignore the others.
+
+            :param name: The variable name.
+            :param value: The value; ``str`` is encoded as UTF-8.
+        """
+        data = SshPacket()
+        data.add_string(name)
+        data.add_string(value)
+
+        self._send_request("env", want_reply=False, data=data.payload)
+        return
+
+    def update_environment(self, environment: dict):
+        """
+            Sends :meth:`set_environment_variable` for each item of ``environment``.
+
+            :param environment: The variable names and values.
+        """
+        for name, value in environment.items():
+            self.set_environment_variable(name, value)
+        return
+
+    def send_signal(self, signal_name: str):
+        """
+            Asks the peer to deliver a signal to the channel's running program (RFC 4254 section 6.9).  It does not
+            wait for an answer (the RFC defines none); the result shows in the program's exit status or
+            ``exit_signal``.
+
+            :param signal_name: The signal name without the "SIG" prefix, for example ``"TERM"`` or ``"INT"``.
+        """
+        data = SshPacket()
+        data.add_string(signal_name)
+
+        self._send_request("signal", want_reply=False, data=data.payload)
+        return
+
     def _encode_terminal_modes(self, modes: dict) -> bytes:
         """
         Encode terminal modes dictionary into bytes.

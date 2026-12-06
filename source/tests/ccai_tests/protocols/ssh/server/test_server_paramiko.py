@@ -1,9 +1,17 @@
 """
-    W12 S1 matrix (c): paramiko's client against our SshServer.  Key exchange with every host key type, the three
-    authentication methods, exec, EXT_INFO (server-sig-algs) and re-keying.
+    W12 S1/S2 matrix (c): paramiko's client against our SshServer.  Key exchange with every host key type, the three
+    authentication methods, exec, EXT_INFO (server-sig-algs) and re-keying.  S2: invoke_shell, get_pty and
+    resize_pty (with the Python handler and with the process handler), environment variables, direct-tcpip
+    channels (and a jump through one), and request_port_forward / accept / cancel_port_forward.
 """
 
+import socket
+import time
 import unittest
+
+from ccai.protocols.ssh.server import PTY_SUPPORTED
+
+from ccai_tests.protocols.ssh.opensshfixture import LoopbackEchoServer, wait_until
 
 from ccai_tests.protocols.ssh.server.serverfixture import (
     BANNER,
@@ -16,7 +24,10 @@ from ccai_tests.protocols.ssh.server.serverfixture import (
     USERNAME,
     SshServerTestCase,
     cached_key,
+    free_port,
     pattern_bytes,
+    port_is_closed,
+    recv_exactly,
 )
 
 try:
@@ -235,6 +246,181 @@ class TestParamikoExec(ParamikoTestCase):
         transport = client.get_transport()
         self.assertIsNone(transport.global_request("keepalive@openssh.com", wait=True))
         self.assertEqual(self.paramiko_exec(client, "echo alive"), (0, b"alive\n", b""))
+        return
+
+
+def paramiko_read_until(channel, marker: bytes, timeout: float = 20) -> bytes:
+    data = bytearray()
+    deadline = time.monotonic() + timeout
+    channel.settimeout(1.0)
+    while marker not in data:
+        if time.monotonic() > deadline:
+            raise TimeoutError("{!r} not seen; got {!r}".format(marker, bytes(data[-400:])))
+        try:
+            chunk = channel.recv(65536)
+        except socket.timeout:
+            continue
+        if len(chunk) == 0:
+            raise EOFError("ended before {!r}; got {!r}".format(marker, bytes(data[-400:])))
+        data.extend(chunk)
+    rtnval = bytes(data)
+    return rtnval
+
+
+def paramiko_recv_exactly(channel, length: int, timeout: float = 30) -> bytes:
+    data = bytearray()
+    deadline = time.monotonic() + timeout
+    channel.settimeout(1.0)
+    while len(data) < length:
+        if time.monotonic() > deadline:
+            raise TimeoutError("{} of {} bytes".format(len(data), length))
+        try:
+            chunk = channel.recv(min(65536, length - len(data)))
+        except socket.timeout:
+            continue
+        if len(chunk) == 0:
+            raise EOFError("{} of {} bytes".format(len(data), length))
+        data.extend(chunk)
+    rtnval = bytes(data)
+    return rtnval
+
+
+class TestParamikoInteractive(ParamikoTestCase):
+
+    def test_invoke_shell_and_resize_pty(self):
+        self.settings.allow_pty = True
+        self.settings.allow_shell = True
+        server = self.start_server()
+        client = self.connect_paramiko(server, password=PASSWORD)
+        channel = client.invoke_shell(term="vt220", width=100, height=40)
+        paramiko_read_until(channel, b"$ ")
+        channel.send(b"size\r")
+        paramiko_read_until(channel, b"100 40 0 0")
+        channel.resize_pty(width=70, height=20, width_pixels=560, height_pixels=320)
+        channel.send(b"size\r")
+        paramiko_read_until(channel, b"70 20 560 320")
+        channel.send(b"exit 6\r")
+        self.assertEqual(channel.recv_exit_status(), 6)
+        self.assertEqual(self.settings.calls_named("pty")[0].term, "vt220")
+        return
+
+    def test_pty_refused_by_default(self):
+        server = self.start_server()
+        client = self.connect_paramiko(server, password=PASSWORD)
+        channel = client.get_transport().open_session(timeout=10)
+        with self.assertRaises(paramiko.SSHException):
+            channel.get_pty()
+        return
+
+    def test_environment_variables(self):
+        self.settings.allow_env = ("CCAI_ONE",)
+        server = self.start_server()
+        client = self.connect_paramiko(server, password=PASSWORD)
+        stdin, stdout, _ = client.exec_command("env CCAI_ONE", environment={"CCAI_ONE": "one", "CCAI_TWO": "two"},
+                                               timeout=20)
+        self.assertEqual(stdout.read(), b"one\n")
+        self.assertEqual(sorted(self.settings.calls_named("env")), ["CCAI_ONE", "CCAI_TWO"])
+        return
+
+    @unittest.skipIf(not PTY_SUPPORTED, "The process handler serves PTYs on POSIX only.")
+    def test_get_pty_and_exec_with_the_process_handler(self):
+        server = self.start_process_server()
+        client = self.connect_paramiko(server, password=PASSWORD)
+        channel = client.get_transport().open_session(timeout=10)
+        channel.get_pty(term="xterm", width=90, height=30)
+        channel.exec_command("stty size; [ -t 0 ] && echo tty; echo $TERM")
+        output = paramiko_read_until(channel, b"xterm\r\n")
+        self.assertIn(b"30 90\r\ntty\r\n", output)
+        self.assertEqual(channel.recv_exit_status(), 0)
+        return
+
+    @unittest.skipIf(not PTY_SUPPORTED, "The process handler serves PTYs and shells on POSIX only.")
+    def test_invoke_shell_and_resize_with_the_process_handler(self):
+        server = self.start_process_server()
+        client = self.connect_paramiko(server, password=PASSWORD)
+        channel = client.invoke_shell(term="xterm", width=120, height=50)
+        channel.send(b"stty size; echo MARK$((6*7))\n")
+        self.assertIn(b"50 120", paramiko_read_until(channel, b"MARK42"))
+        channel.resize_pty(width=80, height=25)
+        channel.send(b"stty size; echo MARK$((6*8))\n")
+        self.assertIn(b"25 80", paramiko_read_until(channel, b"MARK48"))
+        channel.send(b"exit 2\n")
+        self.assertEqual(channel.recv_exit_status(), 2)
+        return
+
+
+class TestParamikoForwarding(ParamikoTestCase):
+
+    def setUp(self):
+        super().setUp()
+        self.echo = LoopbackEchoServer()
+        self.track(self.echo.close)
+        return
+
+    def test_direct_tcpip_channel(self):
+        self.settings.allow_direct = [(LOOPBACK, self.echo.port)]
+        server = self.start_server()
+        client = self.connect_paramiko(server, password=PASSWORD)
+        channel = client.get_transport().open_channel("direct-tcpip", (LOOPBACK, self.echo.port),
+                                                      (LOOPBACK, 5555), timeout=10)
+        payload = pattern_bytes(1024 * 1024, seed=2)
+        channel.sendall(payload)
+        self.assertEqual(paramiko_recv_exactly(channel, len(payload)), payload)
+        channel.close()
+        return
+
+    def test_direct_tcpip_refusals(self):
+        self.settings.allow_direct = [(LOOPBACK, self.echo.port), (LOOPBACK, 1)]
+        server = self.start_server()
+        client = self.connect_paramiko(server, password=PASSWORD)
+        transport = client.get_transport()
+        with self.assertRaises(paramiko.ChannelException) as raised:
+            transport.open_channel("direct-tcpip", (LOOPBACK, free_port()), (LOOPBACK, 5555), timeout=10)
+        self.assertEqual(raised.exception.code, paramiko.common.OPEN_FAILED_ADMINISTRATIVELY_PROHIBITED)
+        with self.assertRaises(paramiko.ChannelException) as raised:
+            transport.open_channel("direct-tcpip", (LOOPBACK, 1), (LOOPBACK, 5555), timeout=10)
+        self.assertEqual(raised.exception.code, paramiko.common.OPEN_FAILED_CONNECT_FAILED)
+        return
+
+    def test_jump_through_a_direct_tcpip_channel(self):
+        target = self.start_server()
+        self.settings.allow_direct = [(LOOPBACK, target.port)]
+        jump = self.start_server()
+        jump_client = self.connect_paramiko(jump, password=PASSWORD)
+        channel = jump_client.get_transport().open_channel("direct-tcpip", (LOOPBACK, target.port),
+                                                           (LOOPBACK, 0), timeout=10)
+        target_client = self.connect_paramiko(target, client=self.new_paramiko_client(target), sock=channel,
+                                              password=PASSWORD)
+        self.assertEqual(self.paramiko_exec(target_client, "echo through-the-jump"),
+                         (0, b"through-the-jump\n", b""))
+        target_client.close()
+        return
+
+    def test_request_port_forward_accept_and_cancel(self):
+        self.settings.allow_forward = True
+        server = self.start_server()
+        client = self.connect_paramiko(server, password=PASSWORD)
+        transport = client.get_transport()
+        port = transport.request_port_forward(LOOPBACK, 0)
+        self.assertGreater(port, 0)
+        with socket.create_connection((LOOPBACK, port), timeout=10) as incoming:
+            channel = transport.accept(10)
+            self.assertIsNotNone(channel)
+            incoming.sendall(b"from the server side")
+            self.assertEqual(paramiko_recv_exactly(channel, 20), b"from the server side")
+            channel.sendall(b"from the client side")
+            self.assertEqual(recv_exactly(incoming, 20), b"from the client side")
+            channel.close()
+        transport.cancel_port_forward(LOOPBACK, port)
+        self.assertTrue(wait_until(lambda: port_is_closed(port), 10))
+        self.assertTrue(wait_until(lambda: server.connections[0].port_forwards() == [], 10))
+        return
+
+    def test_request_port_forward_refused(self):
+        server = self.start_server()
+        client = self.connect_paramiko(server, password=PASSWORD)
+        with self.assertRaises(paramiko.SSHException):
+            client.get_transport().request_port_forward(LOOPBACK, 0)
         return
 
 

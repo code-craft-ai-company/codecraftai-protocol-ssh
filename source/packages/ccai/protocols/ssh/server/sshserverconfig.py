@@ -30,6 +30,10 @@ DEFAULT_MAX_PACKET_SIZE = 32 * 1024
 DEFAULT_WINDOW_SIZE = 2 * 1024 * 1024
 DEFAULT_MAX_AUTH_ATTEMPTS = 6
 DEFAULT_LISTEN_BACKLOG = 16
+# sshd ignores environment variables beyond 128 per session; remote forwards have no sshd limit, but each one is a
+# listening socket and a thread, so they are bounded like channels.
+DEFAULT_MAX_ENVIRONMENT_VARIABLES = 128
+DEFAULT_MAX_REMOTE_FORWARDS = 10
 
 # The largest channel packet the server may advertise: a channel data message with its header and the largest
 # padding must still fit in a transport packet the transport accepts.
@@ -41,6 +45,8 @@ MIN_CHANNEL_PACKET_SIZE = 1024
 DEFAULT_AUTH_TIMEOUT = 120.0
 DEFAULT_SEND_TIMEOUT = 300.0
 DEFAULT_SHUTDOWN_TIMEOUT = 10.0
+DEFAULT_CONNECT_TIMEOUT = 10.0
+DEFAULT_CHANNEL_OPEN_TIMEOUT = 30.0
 
 # The algorithm categories of 'disabled_algorithms': the transport's four plus 'pubkeys', the signature algorithms
 # accepted for public key user authentication (paramiko's name for it).
@@ -80,6 +86,8 @@ class SshServerConfig(Freezable):
                  window_size: int = DEFAULT_WINDOW_SIZE,
                  max_auth_attempts: int = DEFAULT_MAX_AUTH_ATTEMPTS,
                  listen_backlog: int = DEFAULT_LISTEN_BACKLOG,
+                 max_environment_variables: int = DEFAULT_MAX_ENVIRONMENT_VARIABLES,
+                 max_remote_forwards: int = DEFAULT_MAX_REMOTE_FORWARDS,
                  allow_legacy_algorithms: bool = False,
                  disabled_algorithms: Optional[Mapping[str, Sequence[str]]] = None):
         """
@@ -92,6 +100,10 @@ class SshServerConfig(Freezable):
             :param window_size: The receive window the server grants each channel (RFC 4254 section 5.2).
             :param max_auth_attempts: The authentication failures allowed per connection before it is dropped.
             :param listen_backlog: The listen() backlog of the listening socket.
+            :param max_environment_variables: The most "env" requests accepted per session channel; later ones
+                                              are refused without asking the handler.
+            :param max_remote_forwards: The most remote forwards ("tcpip-forward") one connection may have at
+                                        once; further requests are refused.
             :param allow_legacy_algorithms: ``True`` to offer the legacy SHA-1 algorithms (diffie-hellman-
                                             group14-sha1, "ssh-rsa" host key and user key signatures, hmac-sha1)
                                             after every SHA-2 algorithm, for old clients.  Off by default (D2).
@@ -108,6 +120,8 @@ class SshServerConfig(Freezable):
         _check_int_range("window_size", window_size, max_packet_size, MAX_CHANNEL_WINDOW_SIZE)
         _check_int_range("max_auth_attempts", max_auth_attempts, 1, 1000)
         _check_int_range("listen_backlog", listen_backlog, 1, 65535)
+        _check_int_range("max_environment_variables", max_environment_variables, 0, 10000)
+        _check_int_range("max_remote_forwards", max_remote_forwards, 0, 10000)
 
         if not isinstance(allow_legacy_algorithms, bool):
             raise SemanticError("SSH server setting 'allow_legacy_algorithms' must be True or False.")
@@ -129,6 +143,8 @@ class SshServerConfig(Freezable):
         self.window_size = window_size
         self.max_auth_attempts = max_auth_attempts
         self.listen_backlog = listen_backlog
+        self.max_environment_variables = max_environment_variables
+        self.max_remote_forwards = max_remote_forwards
         self.allow_legacy_algorithms = allow_legacy_algorithms
         self.disabled_algorithms = disabled
 
@@ -137,21 +153,25 @@ class SshServerConfig(Freezable):
 
     def __repr__(self) -> str:
         rtnval = ("SshServerConfig(max_connections={}, max_channels_per_connection={}, max_packet_size={}, "
-                  "window_size={}, max_auth_attempts={}, allow_legacy_algorithms={})").format(
+                  "window_size={}, max_auth_attempts={}, max_environment_variables={}, max_remote_forwards={}, "
+                  "allow_legacy_algorithms={})").format(
             self.max_connections, self.max_channels_per_connection, self.max_packet_size, self.window_size,
-            self.max_auth_attempts, self.allow_legacy_algorithms)
+            self.max_auth_attempts, self.max_environment_variables, self.max_remote_forwards,
+            self.allow_legacy_algorithms)
         return rtnval
 
 
 class SshServerAspects(Aspects):
     """
         The timeout aspects of an :class:`SshServer` (D31): how long a client may take to authenticate, how long
-        a write waits for a peer that does not open its channel window, and how long shutdown waits for a
-        connection's threads.  The application chooses them; the server never retries on its own.
+        a write waits for a peer that does not open its channel window, how long shutdown waits for a
+        connection's threads, how long a forwarded connection may take to connect, and how long the client may
+        take to accept a channel the server opens.  The application chooses them; the server never retries on its own.
     """
 
     def __init__(self, *, auth_timeout: float = DEFAULT_AUTH_TIMEOUT, send_timeout: float = DEFAULT_SEND_TIMEOUT,
-                 shutdown_timeout: float = DEFAULT_SHUTDOWN_TIMEOUT, logger_name: Optional[str] = None):
+                 shutdown_timeout: float = DEFAULT_SHUTDOWN_TIMEOUT, connect_timeout: float = DEFAULT_CONNECT_TIMEOUT,
+                 channel_open_timeout: float = DEFAULT_CHANNEL_OPEN_TIMEOUT, logger_name: Optional[str] = None):
         """
             :param auth_timeout: Seconds from accepting a connection until the client must have authenticated
                                  (sshd's LoginGraceTime); the connection is dropped afterwards.
@@ -159,6 +179,11 @@ class SshServerAspects(Aspects):
                                  before it raises TimeoutError.
             :param shutdown_timeout: Seconds closing a connection waits for each of its threads (the transport
                                      reader and the handler's exec workers) to end.
+            :param connect_timeout: Seconds the server waits for the TCP connection of a "direct-tcpip" channel
+                                    (a local forward or jump) before it refuses the channel with
+                                    SSH_OPEN_CONNECT_FAILED.
+            :param channel_open_timeout: Seconds the server waits for the client to confirm a "forwarded-tcpip"
+                                         channel (a remote forward) before it drops the forwarded connection.
             :param logger_name: Optional logger name.
 
             :raises: SemanticError for a timeout that is not a positive number.
@@ -166,10 +191,14 @@ class SshServerAspects(Aspects):
         _check_seconds("auth_timeout", auth_timeout)
         _check_seconds("send_timeout", send_timeout)
         _check_seconds("shutdown_timeout", shutdown_timeout)
+        _check_seconds("connect_timeout", connect_timeout)
+        _check_seconds("channel_open_timeout", channel_open_timeout)
 
         self.auth_timeout = auth_timeout
         self.send_timeout = send_timeout
         self.shutdown_timeout = shutdown_timeout
+        self.connect_timeout = connect_timeout
+        self.channel_open_timeout = channel_open_timeout
 
         super().__init__(connection_timeout=auth_timeout, completion_timeout=shutdown_timeout, max_attempts=1,
                          logger_name=logger_name)

@@ -13,9 +13,11 @@ Highlights
 - SFTP and tunnel support in ``sshsftp.py`` and ``sshtunnel.py``.
 - RFC-aligned implementations of the SSH transport and user authentication layers.
 - An embeddable SSH server, ``ccai.protocols.ssh.server`` (``SshServer`` plus an application ``SshServerHandler``):
-  publickey, password and keyboard-interactive authentication and ``exec`` on session channels, listening on
-  127.0.0.1 and denying everything by default.  See ``userguide/03-00-embedded-ssh-server.rst`` for the API and
-  a complete example.
+  publickey, password and keyboard-interactive authentication; exec, shell, PTYs, environment, signals and exit
+  signals on session channels; local (``direct-tcpip``) and remote (``tcpip-forward``) port forwarding with a
+  loopback-only default bind policy; and an opt-in ``SshProcessHandler`` that runs real programs as the server's
+  OS user.  It listens on 127.0.0.1 and denies everything by default.  See
+  ``userguide/03-00-embedded-ssh-server.rst`` for the API and complete examples.
 
 Security Defaults
 =================

@@ -1,9 +1,11 @@
 """
-    Shared fixtures of the W12 S1 server tests: cached host and user keys, a handler that answers exec requests in
-    Python (no process is run, like the paramiko loopback tests), a bounded test case base class that checks for
-    leftover threads, and helpers for our client, raw protocol peers and the OpenSSH ``ssh`` client.
+    Shared fixtures of the W12 S1/S2 server tests: cached host and user keys, a handler that answers exec and shell
+    requests in Python (no process is run, like the paramiko loopback tests) and makes the S2 decisions (PTY, env,
+    signals, forwarding) as each test sets them, a bounded test case base class that checks for leftover threads,
+    and helpers for our client, raw protocol peers and the OpenSSH ``ssh`` client.
 """
 
+import dataclasses
 import os
 import queue
 import shutil
@@ -26,10 +28,12 @@ from ccai.protocols.ssh.sshtransport import SshTransport
 from ccai.protocols.ssh.server import (
     SshAuthorizedKeys,
     SshAuthResult,
+    SshExitSignal,
     SshKeyboardInteractiveQuery,
     SshServer,
     SshServerAspects,
     SshServerConfig,
+    SshProcessHandler,
     SshServerHandler,
     secrets_equal,
 )
@@ -113,6 +117,17 @@ class HandlerSettings:
         self.calls_lock = threading.Lock()
         # Set by "wait-for-release" commands.
         self.release = threading.Event()
+        # S2 decisions; everything is refused unless a test allows it.
+        self.allow_pty = False
+        self.allow_shell = False
+        self.allow_env = ()
+        self.allow_signals = False
+        self.allow_break = False
+        # The (host, port) destinations direct-tcpip may reach, or "any".
+        self.allow_direct = ()
+        self.allow_forward = False
+        # None for the server's default bind policy, otherwise a callable(address) -> bind address or None.
+        self.forward_bind_policy = None
         return
 
     def authorize(self, key):
@@ -155,12 +170,23 @@ class FixtureHandler(SshServerHandler):
         - ``wait-for-release``: blocks until the test sets ``settings.release`` or the channel closes
         - ``sleep SECONDS``: waits, then status 0 (ends early if the channel closes)
         - ``forbidden``: refused
+        - ``env NAME``: the accepted value of NAME (or nothing)
+        - ``size``: the PTY size as "WIDTH HEIGHT" (or "no-pty")
+        - ``exit-signal NAME``: ends as killed by signal NAME, with a core dump, a message and a language tag
+        - ``wait-signal``: waits for a "signal" request (allowed by ``settings.allow_signals``), then ends as
+          killed by it
+
+        A shell (``settings.allow_shell``) reads lines (ended by LF or CR, as a terminal sends them) and answers
+        the same commands, writing "$ " as its prompt; ``exit N`` ends it.
     """
 
     def __init__(self, settings: HandlerSettings):
         super().__init__()
         self.settings = settings
         self._kbd_round = 0
+        # The signals each channel received, by id(channel): (event, [names]).
+        self._signals = {}
+        self._signals_lock = threading.Lock()
         return
 
     def get_banner(self):
@@ -174,7 +200,7 @@ class FixtureHandler(SshServerHandler):
         self.settings.record("publickey", key.get_name())
         result = SshAuthResult.DENIED
         if username == USERNAME:
-            result = self.settings.authorized_keys.check(key, self.connection.remote_ip)
+            result = self.settings.authorized_keys.check(key, self.connection.remote_ip, connection=self.connection)
         return result
 
     def check_auth_password(self, username, password):
@@ -221,10 +247,114 @@ class FixtureHandler(SshServerHandler):
         self.settings.record("exec", command)
         return command != b"forbidden"
 
+    # S2 decisions -------------------------------------------------------------------------------------------------
+
+    def check_channel_pty_request(self, channel, pty):
+        # A copy: the server keeps the accepted request as channel.pty and updates its size on window-change.
+        self.settings.record("pty", dataclasses.replace(pty, modes=dict(pty.modes)))
+        return self.settings.allow_pty
+
+    def check_channel_window_change_request(self, channel, width, height, pixel_width, pixel_height):
+        self.settings.record("window-change", (width, height, pixel_width, pixel_height))
+        return self.settings.allow_pty
+
+    def check_channel_env_request(self, channel, name, value):
+        self.settings.record("env", name)
+        return name in self.settings.allow_env
+
+    def check_channel_shell_request(self, channel):
+        self.settings.record("shell", None)
+        return self.settings.allow_shell
+
+    def check_channel_signal_request(self, channel, signal_name):
+        self.settings.record("signal", signal_name)
+        if self.settings.allow_signals is not True:
+            return False
+        event, names = self._signal_slot(channel)
+        names.append(signal_name)
+        event.set()
+        return True
+
+    def check_channel_break_request(self, channel, break_length):
+        self.settings.record("break", break_length)
+        return self.settings.allow_break
+
+    def check_channel_direct_tcpip_request(self, channel, destination, originator):
+        self.settings.record("direct-tcpip", (destination, originator))
+        allowed = self.settings.allow_direct
+        return allowed == "any" or tuple(destination) in [tuple(item) for item in allowed]
+
+    def check_port_forward_request(self, address, port):
+        self.settings.record("tcpip-forward", (address, port))
+        return self.settings.allow_forward
+
+    def get_port_forward_bind_address(self, address):
+        policy = self.settings.forward_bind_policy
+        rtnval = policy(address) if policy is not None else super().get_port_forward_bind_address(address)
+        return rtnval
+
+    def _signal_slot(self, channel):
+        with self._signals_lock:
+            slot = self._signals.get(id(channel))
+            if slot is None:
+                slot = (threading.Event(), [])
+                self._signals[id(channel)] = slot
+        return slot
+
+    def _wait_for_signal(self, channel):
+        event, names = self._signal_slot(channel)
+        while not event.wait(0.05):
+            if channel.closed is True:
+                return 0
+        rtnval = SshExitSignal(names[0], core_dumped=True, message="killed by {}".format(names[0]), language="en")
+        return rtnval
+
+    def run_shell_request(self, channel):
+        status = 0
+        channel.stdout.write(b"$ ")
+        line = bytearray()
+        while True:
+            chunk = channel.stdin.read(1)
+            if len(chunk) == 0:
+                break
+            if chunk not in (b"\n", b"\r"):
+                line.extend(chunk)
+                continue
+            command = bytes(line).strip()
+            line = bytearray()
+            if len(command) == 0:
+                continue
+            verb, _, argument = command.partition(b" ")
+            if verb == b"exit":
+                status = int(argument or b"0")
+                break
+            result = self._answer(channel, command)
+            if isinstance(result, SshExitSignal):
+                status = result
+                break
+            channel.stdout.write(b"$ ")
+        return status
+
     def run_exec_request(self, channel, command):
+        rtnval = self._answer(channel, command)
+        return rtnval
+
+    def _answer(self, channel, command):
         verb, _, argument = command.partition(b" ")
         status = 0
-        if verb == b"echo":
+        if verb == b"env":
+            channel.stdout.write(channel.environment.get(argument.decode("ascii"), "").encode("utf-8") + b"\n")
+        elif verb == b"size":
+            pty = channel.pty
+            text = "no-pty" if pty is None else "{} {} {} {}".format(pty.width, pty.height, pty.pixel_width,
+                                                                    pty.pixel_height)
+            channel.stdout.write(text.encode("ascii") + b"\n")
+        elif verb == b"exit-signal":
+            status = SshExitSignal(argument.decode("ascii"), core_dumped=True, message="fixture signal",
+                                   language="en")
+        elif verb == b"wait-signal":
+            status = self._wait_for_signal(channel)
+        elif verb == b"echo":
             channel.stdout.write(argument + b"\n")
         elif verb == b"exit":
             status = int(argument)
@@ -262,6 +392,50 @@ class FixtureHandler(SshServerHandler):
             channel.stderr.write(b"unknown command\n")
             status = 127
         return status
+
+
+class FixtureProcessHandler(SshProcessHandler):
+    """
+        The built-in process handler with the fixture's authentication (the authorized keys and PASSWORD for
+        USERNAME); every program decision is the process handler's own.
+    """
+
+    def __init__(self, settings: HandlerSettings, **options):
+        super().__init__(**options)
+        self.settings = settings
+        return
+
+    def get_allowed_auths(self, username):
+        rtnval = list(self.settings.allowed_auths) if username == USERNAME else []
+        return rtnval
+
+    def check_auth_publickey(self, username, key):
+        result = SshAuthResult.DENIED
+        if username == USERNAME:
+            result = self.settings.authorized_keys.check(key, self.connection.remote_ip, connection=self.connection)
+        return result
+
+    def check_auth_password(self, username, password):
+        result = SshAuthResult.DENIED
+        if username == USERNAME and secrets_equal(PASSWORD, password):
+            result = SshAuthResult.SUCCESS
+        return result
+
+    def check_channel_direct_tcpip_request(self, channel, destination, originator):
+        allowed = self.settings.allow_direct
+        return allowed == "any" or tuple(destination) in [tuple(item) for item in allowed]
+
+    def run_exec_request(self, channel, command):
+        # The result (exit status or SshExitSignal) is recorded as "program-result", for tests that cannot see
+        # the client's side of it reliably.
+        rtnval = super().run_exec_request(channel, command)
+        self.settings.record("program-result", rtnval)
+        return rtnval
+
+    def run_shell_request(self, channel):
+        rtnval = super().run_shell_request(channel)
+        self.settings.record("program-result", rtnval)
+        return rtnval
 
 
 def pattern_bytes(size: int, seed: int = 0) -> bytes:
@@ -374,6 +548,60 @@ class SshServerTestCase(unittest.TestCase):
         server.start()
         self.track(self._close_server_checked(server))
         return server
+
+    def start_process_server(self, config: Optional[SshServerConfig] = None, aspects: Optional[SshServerAspects] = None,
+                             **options) -> SshServer:
+        """
+            Starts an SshServer with the built-in process handler (and the fixture's authentication).  Programs run
+            in a private working directory with HOME pointing at it, PATH from this process and LANG=C, unless
+            ``options`` say otherwise.
+        """
+        workdir = self.private_dir()
+        handler_options = {"cwd": workdir, "kill_grace": 1.0,
+                           "base_environment": {"PATH": os.environ.get("PATH", os.defpath), "HOME": workdir,
+                                                "LANG": "C"}}
+        if os.name != "nt":
+            handler_options["shell"] = "/bin/sh"
+            handler_options["login_shell"] = False
+        else:
+            for name in ("SYSTEMROOT", "COMSPEC", "PATHEXT", "TEMP", "TMP", "WINDIR"):
+                if name in os.environ:
+                    handler_options["base_environment"][name] = os.environ[name]
+        handler_options.update(options)
+        settings = self.settings
+
+        def handler_factory():
+            return FixtureProcessHandler(settings, **handler_options)
+
+        rtnval = self.start_server(config=config, aspects=aspects, handler_factory=handler_factory)
+        return rtnval
+
+    def new_agent(self, server: SshServer, **kwargs):
+        """
+            An SshAgent for the server that logs in with PASSWORD and verifies the host key against a known_hosts
+            file; $HOME points at a private directory so ~/.ssh is never read.
+        """
+        from unittest import mock
+        from ccai.credentials.sshcredential import SshCredential
+        from ccai.interop.aspects import AspectsCmd
+        from ccai.protocols.ssh.sshagent import SshAgent
+
+        home = self.private_dir()
+        patcher = mock.patch.dict(os.environ, {"HOME": home})
+        patcher.start()
+        self.track(patcher.stop)
+        known_hosts = os.path.join(home, "known_hosts")
+        name = format_known_hosts_name(LOOPBACK, server.port)
+        with open(known_hosts, "w", encoding="ascii") as known_hosts_file:
+            for key in server.host_keys:
+                known_hosts_file.write("{} {} {}\n".format(name, key.get_name(), _b64(key.as_bytes())))
+        credential = SshCredential(identifier="s2-test", categories=["ssh"], username=USERNAME, password=PASSWORD)
+        options = {"port": server.port, "verify_host_keys": True, "known_hosts_path": known_hosts,
+                   "aspects": AspectsCmd(connection_timeout=20, inactivity_timeout=30, inactivity_interval=0.05,
+                                         completion_timeout=60, completion_interval=1, monitor_delay=60)}
+        options.update(kwargs)
+        rtnval = SshAgent(LOOPBACK, credential, **options)
+        return rtnval
 
     def _close_server_checked(self, server: SshServer):
         def close():
@@ -516,6 +744,192 @@ class RawPeer:
     def close(self):
         self.transport.close()
         return
+
+    # Connection protocol helpers (RFC 4254) ---------------------------------------------------------------------
+
+    def open_channel(self, kind: str = "session", extra: bytes = b"", sender_channel: int = 0,
+                     window: int = 1 << 20, max_packet: int = 32768) -> SshPacket:
+        """
+            Sends SSH_MSG_CHANNEL_OPEN and returns the server's answer (confirmation or failure), positioned after
+            the message number.
+        """
+        pkt = SshPacket(sshconstants.SSH_MSG_CHANNEL_OPEN)
+        pkt.add_string(kind)
+        pkt.add_uint32(sender_channel)
+        pkt.add_uint32(window)
+        pkt.add_uint32(max_packet)
+        pkt.add_bytes(bytes(extra))
+        self.transport.send_packet(pkt)
+        rtnval = self.next_message(skip=(sshconstants.SSH_MSG_CHANNEL_WINDOW_ADJUST,))
+        return rtnval
+
+    def open_session(self, **kwargs) -> int:
+        """
+            :returns: The server's channel number of a new session channel.
+        """
+        reply = self.open_channel(**kwargs)
+        assert reply.payload[0] == sshconstants.SSH_MSG_CHANNEL_OPEN_CONFIRMATION, reply.payload[0]
+        reply.get_uint32()
+        rtnval = reply.get_uint32()
+        return rtnval
+
+    def channel_request(self, channel_id: int, request: str, fields: bytes = b"", want_reply: bool = True,
+                        skip: Sequence[int] = (sshconstants.SSH_MSG_CHANNEL_WINDOW_ADJUST,)) -> Optional[int]:
+        """
+            Sends a channel request.
+
+            :returns: The message number of the answer (SSH_MSG_CHANNEL_SUCCESS / FAILURE) when ``want_reply``.
+        """
+        pkt = SshPacket(sshconstants.SSH_MSG_CHANNEL_REQUEST)
+        pkt.add_uint32(channel_id)
+        pkt.add_string(request)
+        pkt.add_boolean(want_reply)
+        pkt.add_bytes(bytes(fields))
+        self.transport.send_packet(pkt)
+        rtnval = None
+        if want_reply is True:
+            rtnval = self.next_message(skip=skip).payload[0]
+        return rtnval
+
+    def global_request(self, name: str, fields: bytes = b"", want_reply: bool = True) -> Optional[SshPacket]:
+        """
+            :returns: The answer (SSH_MSG_REQUEST_SUCCESS / FAILURE) positioned after its message number.
+        """
+        pkt = SshPacket(sshconstants.SSH_MSG_GLOBAL_REQUEST)
+        pkt.add_string(name)
+        pkt.add_boolean(want_reply)
+        pkt.add_bytes(bytes(fields))
+        self.transport.send_packet(pkt)
+        rtnval = None
+        if want_reply is True:
+            rtnval = self.next_message(skip=(sshconstants.SSH_MSG_CHANNEL_WINDOW_ADJUST,))
+        return rtnval
+
+    def send_channel_data(self, channel_id: int, data: bytes):
+        pkt = SshPacket(sshconstants.SSH_MSG_CHANNEL_DATA)
+        pkt.add_uint32(channel_id)
+        pkt.add_string(data)
+        self.transport.send_packet(pkt)
+        return
+
+    def send_channel_eof(self, channel_id: int):
+        pkt = SshPacket(sshconstants.SSH_MSG_CHANNEL_EOF)
+        pkt.add_uint32(channel_id)
+        self.transport.send_packet(pkt)
+        return
+
+
+def fields(*values) -> bytes:
+    """
+        Encodes request fields: ``str`` / ``bytes`` as SSH strings, ``bool`` as booleans, ``int`` as uint32.
+    """
+    pkt = SshPacket()
+    for value in values:
+        if isinstance(value, bool):
+            pkt.add_boolean(value)
+        elif isinstance(value, int):
+            pkt.add_uint32(value)
+        else:
+            pkt.add_string(value)
+    rtnval = bytes(pkt.payload)
+    return rtnval
+
+
+def pty_fields(term: str = "xterm", width: int = 80, height: int = 24, pixel_width: int = 0, pixel_height: int = 0,
+               modes: bytes = b"\x00") -> bytes:
+    """
+        The fields of a "pty-req" request.
+    """
+    rtnval = fields(term, width, height, pixel_width, pixel_height, modes)
+    return rtnval
+
+
+def tcpip_fields(host: str, port: int, originator: str = LOOPBACK, originator_port: int = 50000) -> bytes:
+    """
+        The type specific fields of a "direct-tcpip" SSH_MSG_CHANNEL_OPEN.
+    """
+    rtnval = fields(host, port, originator, originator_port)
+    return rtnval
+
+
+def free_port() -> int:
+    """
+        :returns: A TCP port on 127.0.0.1 that was free a moment ago.
+    """
+    probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        probe.bind((LOOPBACK, 0))
+        rtnval = probe.getsockname()[1]
+    finally:
+        probe.close()
+    return rtnval
+
+
+def port_is_closed(port: int) -> bool:
+    """
+        :returns: True if nothing accepts connections on 127.0.0.1:``port``.
+    """
+    try:
+        probe = socket.create_connection((LOOPBACK, port), timeout=2)
+    except OSError:
+        return True
+    probe.close()
+    return False
+
+
+def recv_exactly(sock: socket.socket, length: int) -> bytes:
+    """
+        Reads exactly ``length`` bytes from a socket (whose timeout bounds each read).
+    """
+    data = bytearray()
+    while len(data) < length:
+        chunk = sock.recv(min(65536, length - len(data)))
+        if len(chunk) == 0:
+            raise EOFError("The connection ended after {} of {} bytes.".format(len(data), length))
+        data.extend(chunk)
+    rtnval = bytes(data)
+    return rtnval
+
+
+def channel_read_until(channel, marker: bytes, timeout: float = 20) -> bytes:
+    """
+        Reads a channel until ``marker`` appears.
+
+        :raises: TimeoutError if it does not appear in time, EOFError if the channel ends first.
+    """
+    data = bytearray()
+    deadline = time.monotonic() + timeout
+    while marker not in data:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("{!r} did not appear within {} seconds; got {!r}".format(marker, timeout,
+                                                                                      bytes(data[-500:])))
+        chunk = channel.recv(65536, timeout=min(remaining, 1.0))
+        if len(chunk) == 0 and (channel.closed is True or channel.eof_received is True):
+            raise EOFError("The channel ended before {!r} appeared; got {!r}".format(marker, bytes(data[-500:])))
+        data.extend(chunk)
+    rtnval = bytes(data)
+    return rtnval
+
+
+def channel_read_all(channel, timeout: float = 30) -> bytes:
+    """
+        Reads a channel's data until its end.
+    """
+    data = bytearray()
+    deadline = time.monotonic() + timeout
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("The channel did not end within {} seconds ({} bytes read).".format(timeout,
+                                                                                                   len(data)))
+        chunk = channel.recv(65536, timeout=min(remaining, 1.0))
+        if len(chunk) > 0:
+            data.extend(chunk)
+        elif (channel.eof_received is True or channel.closed is True) and not channel.recv_ready():
+            break
+    rtnval = bytes(data)
+    return rtnval
 
 
 class RawSocketPeer:

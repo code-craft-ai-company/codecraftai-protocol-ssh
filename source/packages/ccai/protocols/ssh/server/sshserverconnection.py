@@ -16,7 +16,7 @@ import logging
 import socket
 import threading
 
-from typing import Callable, List, Optional, Sequence
+from typing import Callable, Iterable, List, Optional, Sequence, Tuple
 
 from ccai.protocols.ssh import sshconstants
 from ccai.protocols.ssh.sshtransport import SshTransport
@@ -33,8 +33,13 @@ class SshServerConnection:
     """
         Serves one client: a server-role :class:`SshTransport` (its reader thread does all protocol work), the
         authentication protocol, then the connection protocol.  It owns these threads, and every one of them ends
-        when the connection closes: the transport reader, the authentication timer (until the user authenticates)
-        and one worker per running exec request.
+        when the connection closes: the transport reader, the authentication timer (until the user authenticates),
+        one worker per running exec or shell request, the connector and relay threads of forwarded connections,
+        and one listener thread per remote forward.
+
+        ``restrictions`` are the authorized_keys restrictions of the key the user logged in with ("no-pty",
+        "no-port-forwarding", "restrict", ...); the server enforces "no-pty", "no-port-forwarding" and "restrict"
+        itself before asking the handler.
     """
 
     def __init__(self, sock: socket.socket, remote_address: tuple, handler, host_keys: Sequence, *,
@@ -61,6 +66,10 @@ class SshServerConnection:
         self.authenticated = threading.Event()
         self.closed = threading.Event()
         self.connection_layer = None
+        self.restrictions = frozenset()
+        # The restrictions of the key being checked by the current publickey request, recorded by
+        # SshAuthorizedKeys.check(..., connection=); they apply once that key authenticates.
+        self.pending_restrictions = frozenset()
 
         publickey_algorithms = accepted_publickey_algorithms(config.allow_legacy_algorithms,
                                                              config.disabled_algorithms.get("pubkeys", ()))
@@ -127,12 +136,35 @@ class SshServerConnection:
                                          max_channels=self.config.max_channels_per_connection,
                                          window_size=self.config.window_size,
                                          max_packet_size=self.config.max_packet_size,
-                                         send_timeout=self.aspects.send_timeout)
+                                         send_timeout=self.aspects.send_timeout,
+                                         max_environment_variables=self.config.max_environment_variables,
+                                         max_remote_forwards=self.config.max_remote_forwards,
+                                         connect_timeout=self.aspects.connect_timeout,
+                                         channel_open_timeout=self.aspects.channel_open_timeout)
         self.connection_layer = layer
         self.transport.register_handler(layer.dispatch_message)
         self.transport.register_close_handler(layer.handle_transport_closed)
         self.authenticated.set()
         return
+
+    def add_restrictions(self, restrictions: Iterable[str]):
+        """
+            Adds authorized_keys style restrictions to the connection ("no-pty", "no-port-forwarding",
+            "restrict", ...).  Restrictions only take features away; they cannot be removed.
+
+            :param restrictions: The restriction names.
+        """
+        self.restrictions = frozenset(self.restrictions) | frozenset(restrictions)
+        return
+
+    def port_forwards(self) -> List[Tuple[str, int]]:
+        """
+            :returns: The client's active remote forwards as ``(bind address, port)`` pairs.
+        """
+        rtnval = []
+        if self.connection_layer is not None:
+            rtnval = self.connection_layer.port_forwards()
+        return rtnval
 
     def rekey(self):
         """

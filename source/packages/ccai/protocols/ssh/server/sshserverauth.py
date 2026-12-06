@@ -306,6 +306,7 @@ class SshServerAuthenticator:
             self._send_failure()
             return
 
+        self.connection.pending_restrictions = frozenset()
         result = self.handler.check_auth_publickey(self.username, key)
         acceptable = result in (SshAuthResult.SUCCESS, SshAuthResult.PARTIAL_SUCCESS)
 
@@ -325,6 +326,9 @@ class SshServerAuthenticator:
             self._send_failure()
             return
 
+        # The authorized_keys restrictions of the key that authenticated (recorded by SshAuthorizedKeys.check
+        # when the handler passes the connection) apply to the rest of the connection.
+        self.connection.add_restrictions(self.connection.pending_restrictions)
         self._apply_result(result, AUTH_METHOD_PUBLICKEY)
         return
 

@@ -1,12 +1,15 @@
 """
-    W12 S1 negative tests: every message the server parses, malformed or out of place.  A malformed message ends the
-    connection with SSH_MSG_DISCONNECT (never a crash or a hang), an unexpected one is answered with
-    SSH_MSG_UNIMPLEMENTED, and the server keeps serving other clients either way.
+    W12 S1/S2 negative tests: every message the server parses, malformed or out of place.  A malformed message ends
+    the connection with SSH_MSG_DISCONNECT (never a crash or a hang), an unexpected one is answered with
+    SSH_MSG_UNIMPLEMENTED, and the server keeps serving other clients either way.  A well-formed request whose
+    values are out of bounds (terminal sizes, mode encodings, variable names, signal names, addresses) is refused
+    without reaching the handler, and the connection goes on.
 """
 
 import os
 import socket
 import struct
+import threading
 import time
 import unittest
 
@@ -17,15 +20,19 @@ from ccai.protocols.ssh.sshpacket import SshPacket
 from ccai.protocols.ssh.sshtransport import DH_GROUP14_PRIME, KEX_STRICT_CLIENT
 from ccai.protocols.ssh.server import SshServerConfig
 
-from ccai_tests.protocols.ssh.opensshfixture import wait_until
+from ccai_tests.protocols.ssh.opensshfixture import LoopbackEchoServer, wait_until
 from ccai_tests.protocols.ssh.server.serverfixture import (
+    LOOPBACK,
     PASSWORD,
     USERNAME,
     RawSocketPeer,
     SshServerTestCase,
     cached_key,
+    fields,
     frame_cleartext,
     kexinit_payload,
+    pty_fields,
+    tcpip_fields,
 )
 
 CLIENT_VERSION = b"SSH-2.0-ccai_negative_test\r\n"
@@ -731,19 +738,45 @@ class TestConnectionNegative(ServerNegativeTestCase):
         return
 
     def test_channel_requests_other_than_exec_are_refused(self):
+        # The fixture handler allows exec only: every other request is refused by the default-deny handler
+        # methods (S2 parses each request's fields, so each is sent well-formed; malformed ones are tested in
+        # test_server_session.py).
         server = self.start_server()
         peer = self.authenticated_peer(server)
         confirmation = self.open_session(peer)
         confirmation.get_uint32()
         local_id = confirmation.get_uint32()
-        for request in ("pty-req", "shell", "env", "subsystem", "x11-req", "auth-agent-req@openssh.com",
-                        "signal", "window-change", "unknown@example.com"):
+        pty_fields = SshPacket()
+        pty_fields.add_string("xterm")
+        for value in (80, 24, 0, 0):
+            pty_fields.add_uint32(value)
+        pty_fields.add_string(b"\x00")
+        string_field = SshPacket()
+        string_field.add_string("ignored")
+        env_fields = SshPacket()
+        env_fields.add_string("LANG")
+        env_fields.add_string("C")
+        signal_fields = SshPacket()
+        signal_fields.add_string("TERM")
+        size_fields = SshPacket()
+        for value in (80, 24, 0, 0):
+            size_fields.add_uint32(value)
+        x11_fields = SshPacket()
+        x11_fields.add_boolean(False)
+        x11_fields.add_string("MIT-MAGIC-COOKIE-1")
+        x11_fields.add_string("00")
+        x11_fields.add_uint32(0)
+        requests = (("pty-req", pty_fields.payload), ("shell", b""), ("env", env_fields.payload),
+                    ("subsystem", string_field.payload), ("x11-req", x11_fields.payload),
+                    ("auth-agent-req@openssh.com", b""), ("signal", signal_fields.payload),
+                    ("window-change", size_fields.payload), ("unknown@example.com", string_field.payload))
+        for request, fields in requests:
             with self.subTest(request=request):
                 pkt = SshPacket(sshconstants.SSH_MSG_CHANNEL_REQUEST)
                 pkt.add_uint32(local_id)
                 pkt.add_string(request)
                 pkt.add_boolean(True)
-                pkt.add_string("ignored")
+                pkt.add_bytes(bytes(fields))
                 peer.transport.send_packet(pkt)
                 self.assertEqual(peer.next_message().payload[0], sshconstants.SSH_MSG_CHANNEL_FAILURE)
         return
@@ -786,14 +819,22 @@ class TestConnectionNegative(ServerNegativeTestCase):
     def test_global_requests(self):
         server = self.start_server()
         peer = self.authenticated_peer(server)
+        # tcpip-forward and cancel-tcpip-forward carry an address and a port (S2 parses them); the fixture handler
+        # allows no forwarding.
+        forward_fields = SshPacket()
+        forward_fields.add_string("127.0.0.1")
+        forward_fields.add_uint32(0)
         for name, expected in (("keepalive@openssh.com", sshconstants.SSH_MSG_REQUEST_FAILURE),
                                ("tcpip-forward", sshconstants.SSH_MSG_REQUEST_FAILURE),
+                               ("cancel-tcpip-forward", sshconstants.SSH_MSG_REQUEST_FAILURE),
                                ("unknown@example.com", sshconstants.SSH_MSG_REQUEST_FAILURE),
                                ("no-more-sessions@openssh.com", sshconstants.SSH_MSG_REQUEST_SUCCESS)):
             with self.subTest(request=name):
                 pkt = SshPacket(sshconstants.SSH_MSG_GLOBAL_REQUEST)
                 pkt.add_string(name)
                 pkt.add_boolean(True)
+                if name in ("tcpip-forward", "cancel-tcpip-forward"):
+                    pkt.add_bytes(bytes(forward_fields.payload))
                 peer.transport.send_packet(pkt)
                 self.assertEqual(peer.next_message().payload[0], expected)
 
@@ -840,6 +881,378 @@ class TestConnectionNegative(ServerNegativeTestCase):
         peer.transport.send_packet(pkt)
         self.assert_disconnected(peer, "PROTOCOL_ERROR")
         self.assert_server_still_serves(server)
+        return
+
+
+FAILURE = sshconstants.SSH_MSG_CHANNEL_FAILURE
+SUCCESS = sshconstants.SSH_MSG_CHANNEL_SUCCESS
+
+
+class TestSessionRequestsNegative(ServerNegativeTestCase):
+    """
+        pty-req, window-change, env, signal, break and shell: malformed, out of bounds and out of order.
+    """
+
+    def session(self, server=None):
+        if server is None:
+            server = self.start_server()
+        peer = self.authenticated_peer(server)
+        channel_id = peer.open_session()
+        rtnval = (peer, channel_id)
+        return rtnval
+
+    def test_truncated_or_trailing_requests_disconnect(self):
+        self.settings.allow_pty = True
+        server = self.start_server()
+        cases = (("pty-req", fields("xterm", 80, 24)), ("pty-req", pty_fields() + b"junk"),
+                 ("window-change", fields(80, 24, 0)), ("window-change", fields(80, 24, 0, 0, 0)),
+                 ("env", fields("NAME")), ("env", fields("NAME", "v", "junk")), ("signal", b""),
+                 ("signal", fields("TERM", "junk")), ("break", b"\x00\x00"), ("break", fields(10, 10)),
+                 ("shell", fields("junk")))
+        for request, body in cases:
+            with self.subTest(request=request, length=len(body)):
+                peer, channel_id = self.session(server)
+                if request == "window-change":
+                    self.assertEqual(peer.channel_request(channel_id, "pty-req", pty_fields()), SUCCESS)
+                peer.channel_request(channel_id, request, body, want_reply=False)
+                self.assert_disconnected(peer, "PROTOCOL_ERROR")
+        self.assert_server_still_serves(server)
+        return
+
+    def test_malformed_terminal_modes_are_refused(self):
+        self.settings.allow_pty = True
+        server = self.start_server()
+        peer, channel_id = self.session(server)
+        for modes in (b"\x35\x00\x00", b"\x01", b"\x35\x00\x00\x00\x01" * 900):
+            with self.subTest(length=len(modes)):
+                self.assertEqual(peer.channel_request(channel_id, "pty-req", pty_fields(modes=modes)), FAILURE)
+        self.assertEqual(self.settings.calls_named("pty"), [])
+        self.assertTrue(peer.transport.is_active())
+        return
+
+    def test_unknown_mode_opcode_stops_the_parsing(self):
+        self.settings.allow_pty = True
+        server = self.start_server()
+        peer, channel_id = self.session(server)
+        # ECHO=0, then opcode 200 (size unknown, RFC 4254 section 8): the rest is ignored.
+        modes = b"\x35\x00\x00\x00\x00" + b"\xc8garbage" + b"\x01\x00\x00\x00\x03"
+        self.assertEqual(peer.channel_request(channel_id, "pty-req", pty_fields(modes=modes)), SUCCESS)
+        self.assertEqual(self.settings.calls_named("pty")[0].modes, {53: 0})
+        return
+
+    def test_out_of_bound_terminal_values_are_refused(self):
+        self.settings.allow_pty = True
+        server = self.start_server()
+        peer, channel_id = self.session(server)
+        for body in (pty_fields(width=0xFFFFFFFF), pty_fields(height=70000), pty_fields(pixel_width=1 << 20),
+                     pty_fields(term="x" * 300), pty_fields(term="bad\nterm"), pty_fields(term=b"\xff\xfe")):
+            with self.subTest(body=body[:40]):
+                self.assertEqual(peer.channel_request(channel_id, "pty-req", body), FAILURE)
+        self.assertEqual(self.settings.calls_named("pty"), [])
+        self.assertEqual(peer.channel_request(channel_id, "pty-req", pty_fields(width=65535, height=65535)), SUCCESS)
+        # Huge window changes are refused and the size stays.
+        self.assertEqual(peer.channel_request(channel_id, "window-change", fields(0xFFFFFFFF, 1, 0, 0)), FAILURE)
+        self.assertEqual(peer.channel_request(channel_id, "window-change", fields(100, 0x10000, 0, 0)), FAILURE)
+        self.assertEqual(self.settings.calls_named("window-change"), [])
+        return
+
+    def test_setup_requests_out_of_order_are_refused(self):
+        self.settings.allow_pty = True
+        self.settings.allow_shell = True
+        self.settings.allow_env = ("LANG",)
+        server = self.start_server()
+        peer, channel_id = self.session(server)
+        # window-change without a PTY, signal without a program.
+        self.assertEqual(peer.channel_request(channel_id, "window-change", fields(80, 24, 0, 0)), FAILURE)
+        self.assertEqual(peer.channel_request(channel_id, "signal", fields("TERM")), FAILURE)
+        self.assertEqual(peer.channel_request(channel_id, "pty-req", pty_fields()), SUCCESS)
+        self.assertEqual(peer.channel_request(channel_id, "pty-req", pty_fields()), FAILURE)
+        self.assertEqual(peer.channel_request(channel_id, "shell"), SUCCESS)
+        # After the program started (its prompt is skipped): no PTY, environment or second program.
+        skip = (sshconstants.SSH_MSG_CHANNEL_WINDOW_ADJUST, sshconstants.SSH_MSG_CHANNEL_DATA)
+        self.assertEqual(peer.channel_request(channel_id, "pty-req", pty_fields(), skip=skip), FAILURE)
+        self.assertEqual(peer.channel_request(channel_id, "env", fields("LANG", "C"), skip=skip), FAILURE)
+        self.assertEqual(peer.channel_request(channel_id, "exec", fields("echo x"), skip=skip), FAILURE)
+        self.assertEqual(peer.channel_request(channel_id, "shell", skip=skip), FAILURE)
+        self.assertEqual(len(self.settings.calls_named("pty")), 1)
+        self.assertEqual(self.settings.calls_named("env"), [])
+        return
+
+    def test_env_flooding_is_bounded(self):
+        self.settings.allow_env = ("V0", "V1", "V2")
+        server = self.start_server(config=SshServerConfig(max_environment_variables=4))
+        peer, channel_id = self.session(server)
+        answers = [peer.channel_request(channel_id, "env", fields("V{}".format(index), "x" * 1000))
+                   for index in range(50)]
+        self.assertEqual(answers, [SUCCESS, SUCCESS, SUCCESS, FAILURE] + [FAILURE] * 46)
+        # The handler was asked four times, never for the flood beyond the limit.
+        self.assertEqual(len(self.settings.calls_named("env")), 4)
+        self.assertTrue(peer.transport.is_active())
+        return
+
+    def test_invalid_env_variables_are_refused_without_the_handler(self):
+        self.settings.allow_env = ("OK", "A_B")
+        server = self.start_server()
+        peer, channel_id = self.session(server)
+        for name, value in (("", "x"), ("1ABC", "x"), ("A=B", "x"), ("A B", "x"), ("A-B", "x"), ("N" * 257, "x"),
+                            ("OK", "nul\x00inside"), ("OK", "v" * 40000), ("OK", b"\xff\xfe")):
+            with self.subTest(name=name[:20]):
+                self.assertEqual(peer.channel_request(channel_id, "env", fields(name, value)), FAILURE)
+        self.assertEqual(self.settings.calls_named("env"), [])
+        return
+
+    def test_signal_names(self):
+        self.settings.allow_signals = True
+        server = self.start_server()
+        peer, channel_id = self.session(server)
+        self.assertEqual(peer.channel_request(channel_id, "exec", fields("wait-for-release")), SUCCESS)
+        for name in ("SIGTERM", "term", "", "TERMX", "X" * 65, "bad name@x", "INT\x00", b"\xff"):
+            with self.subTest(name=name):
+                self.assertEqual(peer.channel_request(channel_id, "signal", fields(name)), FAILURE)
+        self.assertEqual(self.settings.calls_named("signal"), [])
+        for name in ("USR2", "HUP", "WINCH@openssh.com"):
+            with self.subTest(name=name):
+                self.assertEqual(peer.channel_request(channel_id, "signal", fields(name)), SUCCESS)
+        self.assertEqual(self.settings.calls_named("signal"), ["USR2", "HUP", "WINCH@openssh.com"])
+        self.settings.release.set()
+        return
+
+    def test_break_is_clamped_and_refused_by_default(self):
+        server = self.start_server()
+        peer, channel_id = self.session(server)
+        self.assertEqual(peer.channel_request(channel_id, "break", fields(500)), FAILURE)
+        self.settings.allow_break = True
+        self.assertEqual(peer.channel_request(channel_id, "break", fields(0xFFFFFFFF)), SUCCESS)
+        self.assertEqual(self.settings.calls_named("break"), [500, 3000])
+        return
+
+    def test_x11_and_agent_forwarding_stay_refused(self):
+        self.settings.allow_pty = True
+        self.settings.allow_shell = True
+        server = self.start_server()
+        peer, channel_id = self.session(server)
+        self.assertEqual(peer.channel_request(channel_id, "x11-req", fields(False, "MIT-MAGIC-COOKIE-1", "00", 0)),
+                         FAILURE)
+        self.assertEqual(peer.channel_request(channel_id, "auth-agent-req@openssh.com"), FAILURE)
+        for kind in ("x11", "auth-agent@openssh.com"):
+            reply = peer.open_channel(kind, sender_channel=5)
+            self.assertEqual(reply.payload[0], sshconstants.SSH_MSG_CHANNEL_OPEN_FAILURE)
+        return
+
+
+class TestForwardingNegative(ServerNegativeTestCase):
+    """
+        direct-tcpip opens, tcpip-forward / cancel-tcpip-forward requests and the data of forwarding channels.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.echo = LoopbackEchoServer()
+        self.track(self.echo.close)
+        return
+
+    def open_direct(self, peer, host=LOOPBACK, port=None, sender_channel=0, window=1 << 20, max_packet=32768):
+        if port is None:
+            port = self.echo.port
+        reply = peer.open_channel("direct-tcpip", tcpip_fields(host, port), sender_channel=sender_channel,
+                                  window=window, max_packet=max_packet)
+        return reply
+
+    def failure_reason(self, reply) -> int:
+        self.assertEqual(reply.payload[0], sshconstants.SSH_MSG_CHANNEL_OPEN_FAILURE)
+        reply.get_uint32()
+        rtnval = reply.get_uint32()
+        return rtnval
+
+    def test_forward_to_an_unapproved_destination_is_prohibited(self):
+        self.settings.allow_direct = [(LOOPBACK, self.echo.port)]
+        server = self.start_server()
+        peer = self.authenticated_peer(server)
+        for host, port in (("localhost", self.echo.port), (LOOPBACK, self.echo.port + 1 if self.echo.port < 65535
+                                                           else 1), ("192.0.2.1", 22)):
+            with self.subTest(host=host, port=port):
+                self.assertEqual(self.failure_reason(self.open_direct(peer, host, port)),
+                                 sshconstants.SSH_OPEN_ADMINISTRATIVELY_PROHIBITED)
+        self.assertEqual(len(self.settings.calls_named("direct-tcpip")), 3)
+        return
+
+    def test_invalid_destinations_are_refused_without_the_handler(self):
+        self.settings.allow_direct = "any"
+        server = self.start_server()
+        peer = self.authenticated_peer(server)
+        for host, port in ((LOOPBACK, 0), (LOOPBACK, 70000), ("", 80), ("h" * 300, 80), ("nul\x00host", 80),
+                           (b"\xff\xfe", 80)):
+            with self.subTest(host=host[:20], port=port):
+                self.assertEqual(self.failure_reason(self.open_direct(peer, host, port)),
+                                 sshconstants.SSH_OPEN_CONNECT_FAILED)
+        self.assertEqual(self.settings.calls_named("direct-tcpip"), [])
+        self.assertEqual(self.failure_reason(self.open_direct(peer, max_packet=0)),
+                         sshconstants.SSH_OPEN_ADMINISTRATIVELY_PROHIBITED)
+        return
+
+    def test_malformed_direct_tcpip_open_disconnects(self):
+        self.settings.allow_direct = "any"
+        server = self.start_server()
+        for extra in (fields(LOOPBACK, 80, LOOPBACK), tcpip_fields(LOOPBACK, 80) + b"junk", fields(LOOPBACK)):
+            with self.subTest(length=len(extra)):
+                peer = self.authenticated_peer(server)
+                pkt = SshPacket(sshconstants.SSH_MSG_CHANNEL_OPEN)
+                pkt.add_string("direct-tcpip")
+                for value in (0, 1 << 20, 32768):
+                    pkt.add_uint32(value)
+                pkt.add_bytes(extra)
+                peer.transport.send_packet(pkt)
+                self.assert_disconnected(peer, "PROTOCOL_ERROR")
+        self.assert_server_still_serves(server)
+        return
+
+    def test_tcpip_forward_on_a_non_loopback_address_needs_approval(self):
+        self.settings.allow_forward = True
+        server = self.start_server()
+        peer = self.authenticated_peer(server)
+        for address in ("192.0.2.1", "198.51.100.7", "2001:db8::1", "example.com", "a" * 300, b"\xff"):
+            with self.subTest(address=address[:20]):
+                reply = peer.global_request("tcpip-forward", fields(address, 0))
+                self.assertEqual(reply.payload[0], sshconstants.SSH_MSG_REQUEST_FAILURE)
+        reply = peer.global_request("tcpip-forward", fields(LOOPBACK, 70000))
+        self.assertEqual(reply.payload[0], sshconstants.SSH_MSG_REQUEST_FAILURE)
+        self.assertEqual(server.connections[0].port_forwards(), [])
+        return
+
+    def test_cancel_of_an_unknown_forward_fails(self):
+        self.settings.allow_forward = True
+        server = self.start_server()
+        peer = self.authenticated_peer(server)
+        reply = peer.global_request("tcpip-forward", fields(LOOPBACK, 0))
+        port = reply.get_uint32()
+        for address, cancel_port in ((LOOPBACK, port + 1), ("localhost", port), (LOOPBACK, 0), ("", port)):
+            with self.subTest(address=address, port=cancel_port):
+                reply = peer.global_request("cancel-tcpip-forward", fields(address, cancel_port))
+                self.assertEqual(reply.payload[0], sshconstants.SSH_MSG_REQUEST_FAILURE)
+        self.assertEqual(server.connections[0].port_forwards(), [(LOOPBACK, port)])
+        return
+
+    def test_malformed_forward_requests_disconnect(self):
+        self.settings.allow_forward = True
+        server = self.start_server()
+        for name, body in (("tcpip-forward", fields(LOOPBACK)), ("tcpip-forward", fields(LOOPBACK, 0, "junk")),
+                           ("cancel-tcpip-forward", b""), ("cancel-tcpip-forward", fields(LOOPBACK, 0) + b"x")):
+            with self.subTest(name=name, length=len(body)):
+                peer = self.authenticated_peer(server)
+                peer.global_request(name, body, want_reply=False)
+                self.assert_disconnected(peer, "PROTOCOL_ERROR")
+        return
+
+    def test_data_on_a_half_closed_forward_is_discarded(self):
+        self.settings.allow_direct = [(LOOPBACK, self.echo.port)]
+        server = self.start_server(config=SshServerConfig(max_packet_size=1024, window_size=4096))
+        peer = self.authenticated_peer(server)
+        confirmation = self.open_direct(peer)
+        self.assertEqual(confirmation.payload[0], sshconstants.SSH_MSG_CHANNEL_OPEN_CONFIRMATION)
+        confirmation.get_uint32()
+        server_channel = confirmation.get_uint32()
+        peer.send_channel_data(server_channel, b"before")
+        peer.send_channel_eof(server_channel)
+        # Data after EOF violates RFC 4254 section 5.3; like sshd the server drops it and returns the window, so
+        # more than a window of it is no overrun.
+        for _ in range(8):
+            peer.send_channel_data(server_channel, b"z" * 1024)
+        received = bytearray()
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and b"before" not in received:
+            message = peer.next_message(skip=(sshconstants.SSH_MSG_CHANNEL_WINDOW_ADJUST,))
+            if message.payload[0] == sshconstants.SSH_MSG_CHANNEL_DATA:
+                message.get_uint32()
+                received.extend(message.get_string())
+        self.assertEqual(bytes(received), b"before")
+        self.assertTrue(peer.transport.is_active())
+        return
+
+    def test_window_overrun_on_a_direct_tcpip_channel_disconnects(self):
+        from unittest import mock
+        from ccai.protocols.ssh.server import sshserverchannel
+
+        # The relay returns window as it writes to the socket, and the kernel's socket buffers would take these few
+        # KiB at once, so whether a packet overruns would depend on timing.  The relay's channel-to-socket direction
+        # is held back until the end of the test, so nothing is consumed and the fifth packet overruns every time.
+        release = threading.Event()
+
+        class HeldRelay(sshserverchannel.SshChannelRelay):
+            def channel_to_socket(self):
+                release.wait(30)
+                super().channel_to_socket()
+                return
+
+        patcher = mock.patch.object(sshserverchannel, "SshChannelRelay", HeldRelay)
+        patcher.start()
+        self.track(patcher.stop)
+
+        self.settings.allow_direct = [(LOOPBACK, self.echo.port)]
+        server = self.start_server(config=SshServerConfig(max_packet_size=1024, window_size=4096))
+        # Registered after the server, so it runs first (closers run in reverse) if the test fails early.
+        self.track(release.set)
+        peer = self.authenticated_peer(server)
+        confirmation = self.open_direct(peer, window=0)
+        confirmation.get_uint32()
+        server_channel = confirmation.get_uint32()
+        for _ in range(5):
+            peer.send_channel_data(server_channel, b"w" * 1024)
+        self.assert_disconnected(peer, "PROTOCOL_ERROR")
+        release.set()
+        self.assert_server_still_serves(server)
+        return
+
+    def test_oversized_packet_on_a_forwarded_tcpip_channel_disconnects(self):
+        self.settings.allow_forward = True
+        server = self.start_server(config=SshServerConfig(max_packet_size=1024, window_size=4096))
+        peer = self.authenticated_peer(server)
+        port = peer.global_request("tcpip-forward", fields(LOOPBACK, 0)).get_uint32()
+        incoming = socket.create_connection((LOOPBACK, port), timeout=10)
+        self.track(incoming.close)
+        opened = peer.next_message()
+        self.assertEqual(opened.payload[0], sshconstants.SSH_MSG_CHANNEL_OPEN)
+        opened.get_string()
+        server_channel = opened.get_uint32()
+        self.assertEqual((opened.get_uint32(), opened.get_uint32()), (4096, 1024))
+        pkt = SshPacket(sshconstants.SSH_MSG_CHANNEL_OPEN_CONFIRMATION)
+        for value in (server_channel, 9, 1 << 20, 32768):
+            pkt.add_uint32(value)
+        peer.transport.send_packet(pkt)
+        peer.send_channel_data(server_channel, b"o" * 1025)
+        self.assert_disconnected(peer, "PROTOCOL_ERROR")
+        return
+
+    def test_answers_to_channel_opens_the_server_never_sent_disconnect(self):
+        self.settings.allow_direct = [(LOOPBACK, self.echo.port)]
+        server = self.start_server()
+        for msg_id in (sshconstants.SSH_MSG_CHANNEL_OPEN_CONFIRMATION, sshconstants.SSH_MSG_CHANNEL_OPEN_FAILURE):
+            with self.subTest(msg_id=msg_id):
+                peer = self.authenticated_peer(server)
+                channel_id = peer.open_session()
+                pkt = SshPacket(msg_id)
+                pkt.add_uint32(channel_id)
+                if msg_id == sshconstants.SSH_MSG_CHANNEL_OPEN_CONFIRMATION:
+                    for value in (3, 1000, 1000):
+                        pkt.add_uint32(value)
+                else:
+                    pkt.add_uint32(2)
+                    pkt.add_string("x")
+                    pkt.add_string("")
+                peer.transport.send_packet(pkt)
+                self.assert_disconnected(peer, "PROTOCOL_ERROR")
+        return
+
+    def test_session_requests_on_a_forwarding_channel_are_refused(self):
+        self.settings.allow_direct = [(LOOPBACK, self.echo.port)]
+        self.settings.allow_pty = True
+        server = self.start_server()
+        peer = self.authenticated_peer(server)
+        confirmation = self.open_direct(peer)
+        confirmation.get_uint32()
+        server_channel = confirmation.get_uint32()
+        self.assertEqual(peer.channel_request(server_channel, "exec", fields("echo x")), FAILURE)
+        self.assertEqual(peer.channel_request(server_channel, "pty-req", pty_fields()), FAILURE)
+        self.assertEqual(self.settings.calls_named("exec"), [])
         return
 
 
