@@ -69,6 +69,29 @@ Run ``unittest`` tests:
 
    python -m unittest discover -s source/tests -p "test_*.py"
 
+OpenSSH test bed
+----------------
+
+The ``test_openssh_*.py`` modules in ``source/tests/ccai_tests/protocols/ssh/`` run the client against a real
+OpenSSH server. The fixture in ``opensshfixture.py`` starts an unprivileged ``sshd -D -e -f <generated config>``
+for each test class. It binds only to ``127.0.0.1`` on a free ephemeral port and generates its host keys
+(Ed25519, ECDSA P-256, RSA 3072), client keys and ``authorized_keys`` in a private (0700) temporary directory. It
+removes them all when the class ends, and it checks that no ``sshd`` process is left behind. It needs no root
+and no network, and it does not use or change ``~/.ssh`` or the system's sshd. The tests log in as the current
+OS user with public keys only. Password and keyboard-interactive login stay on the paramiko loopback tests in
+``test_loopback_endtoend.py``.
+
+- Linux and macOS: ``sshd`` is found on ``PATH`` or in the usual ``sbin`` directories. The tests also need
+  ``ssh-keygen`` (and ``ssh-agent`` / ``ssh-add`` for the agent tests).
+- Windows: the tests are skipped with the reason unless an OpenSSH server (``sshd.exe``) is installed, starts
+  unprivileged and has a POSIX login shell.
+- When ``sshd`` is missing or does not start, the tests are skipped. The skip reason includes sshd's log, with
+  any key material removed.
+
+Features the client does not have yet are pinned as expected failures. Each one's docstring names the parity
+item that will close it: jump, stdin, pty/shell, sftp-write, ecdsa, agent-auth, keepalive or other. Each test
+runs with a time limit, and it fails if it leaves client threads running.
+
 Run TestBase tests (when test roots are populated):
 
 .. code-block:: bash
