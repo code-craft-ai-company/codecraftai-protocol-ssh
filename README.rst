@@ -12,14 +12,21 @@ Highlights
 - Key and authentication helpers in ``sshkeys.py`` and ``sshauth.py``.
 - SFTP and tunnel support in ``sshsftp.py`` and ``sshtunnel.py``.
 - RFC-aligned implementations of the SSH transport and user authentication layers.
+- An embeddable SSH server, ``ccai.protocols.ssh.server`` (``SshServer`` plus an application ``SshServerHandler``):
+  publickey, password and keyboard-interactive authentication and ``exec`` on session channels, listening on
+  127.0.0.1 and denying everything by default.  See ``userguide/03-00-embedded-ssh-server.rst`` for the API and
+  a complete example.
 
 Security Defaults
 =================
 
 - Host keys are verified against ``~/.ssh/known_hosts`` (and ``known_hosts_path``); unknown host keys are
   rejected. Pass ``verify_host_keys=False`` to ``SshAgent`` / ``SshSession`` only for ephemeral lab devices.
-- Only SHA-2 based algorithms are offered: ``curve25519-sha256``, ``diffie-hellman-group14-sha256``,
+- Only SHA-2 based algorithms are offered: ``curve25519-sha256`` (and ``@libssh.org``),
+  ``ecdh-sha2-nistp256/384/521``, ``diffie-hellman-group16-sha512``, ``diffie-hellman-group14-sha256``,
   ``ssh-ed25519``, ``rsa-sha2-512`` / ``rsa-sha2-256``, ``aes*-ctr``, ``hmac-sha2-256`` / ``hmac-sha2-512``.
+  ECDSA host key algorithms are requested only from a host already known by an ECDSA key.  Strict key exchange
+  (``kex-strict-c-v00@openssh.com``, the Terrapin countermeasure) is offered and used when the server supports it.
   The legacy SHA-1 based algorithms (``diffie-hellman-group14-sha1``, ``ssh-rsa`` host key and user key
   signatures, ``hmac-sha1``) are not offered by default, and a server that supports nothing else is refused with
   a ``ProtocolError`` that says so. For an old server that cannot be upgraded, opt in explicitly with

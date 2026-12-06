@@ -130,6 +130,22 @@ class SshChannel(threading.Thread):
             :returns: The number of bytes sent, which is always the full length of the data.
             :raises: ConnectionError, TimeoutError
         """
+        sent_length = self._send_data(data, timeout, None)
+        return sent_length
+
+    def _send_data(self, data: Union[bytes, str], timeout: Optional[float], data_type_code: Optional[int]) -> int:
+        """
+            The body of :meth:`send`, shared with the server channel's stderr: sends ``data`` as
+            SSH_MSG_CHANNEL_DATA, or as SSH_MSG_CHANNEL_EXTENDED_DATA of ``data_type_code`` when one is given.
+            Extended data consumes the same window (RFC 4254 section 5.2).
+
+            :param data: The data to send.
+            :param timeout: The maximum number of seconds to wait each time the peer's window is exhausted.
+            :param data_type_code: ``None`` for ordinary data, otherwise the extended data type.
+
+            :returns: The number of bytes sent.
+            :raises: ConnectionError, TimeoutError
+        """
         if not self.active or self.closed:
             raise ConnectionError("Channel closed")
 
@@ -168,8 +184,13 @@ class SshChannel(threading.Thread):
             packet_length = self._reserve_remote_window(wanted_length, wait_timeout, sent_length, total_length)
 
             chunk = data[sent_length:sent_length + packet_length]
-            pkt = SshPacket(sshconstants.SSH_MSG_CHANNEL_DATA)
-            pkt.add_uint32(self.remote_id)
+            if data_type_code is None:
+                pkt = SshPacket(sshconstants.SSH_MSG_CHANNEL_DATA)
+                pkt.add_uint32(self.remote_id)
+            else:
+                pkt = SshPacket(sshconstants.SSH_MSG_CHANNEL_EXTENDED_DATA)
+                pkt.add_uint32(self.remote_id)
+                pkt.add_uint32(data_type_code)
             pkt.add_string(chunk)
             self.connection.transport.send_packet(pkt)
 
