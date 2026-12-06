@@ -31,8 +31,9 @@ logger = logging.getLogger(__name__)
 AUTHORIZED_KEY_TYPES = ("ssh-ed25519", "ssh-rsa") + tuple(ECDSA_KEY_TYPES.keys())
 
 # The options this helper understands (sshd(8) AUTHORIZED_KEYS FILE FORMAT; option names are case-insensitive).
-# The restriction flags only take features away.  The S1 server offers none of the features they restrict (PTY,
-# forwarding, agent forwarding, X11, ~/.ssh/rc); they are kept on the entry for the handlers that add them.
+# The restriction flags only take features away.  They are kept on the entry; check(..., connection=) records them
+# on the connection, where the server enforces "no-pty", "no-port-forwarding" and "restrict" itself.  The server
+# never offers agent forwarding, X11 or ~/.ssh/rc, so the other flags hold without enforcement.
 RESTRICTION_OPTIONS = ("restrict", "no-pty", "no-port-forwarding", "no-agent-forwarding", "no-x11-forwarding",
                        "no-user-rc")
 # 'from' (source address patterns) and 'expiry-time' are enforced by the helper itself.
@@ -361,16 +362,36 @@ class SshAuthorizedKeys:
                 break
         return rtnval
 
-    def check(self, key, remote_address: Optional[str] = None) -> SshAuthResult:
+    def check(self, key, remote_address: Optional[str] = None, *, connection=None) -> SshAuthResult:
         """
-            The answer for :meth:`SshServerHandler.check_auth_publickey`.
+            The answer for :meth:`SshServerHandler.check_auth_publickey`.  Pass the handler's ``connection`` so
+            the restrictions of the matching line ("no-pty", "no-port-forwarding", "restrict") are enforced once
+            the key authenticates.  Without it they could not be enforced, so a line with restrictions is refused
+            (secure default); lines without restrictions are unaffected.
+
+            .. code-block:: python
+
+                def check_auth_publickey(self, username, key):
+                    return self.authorized_keys.check(key, self.connection.remote_ip, connection=self.connection)
 
             :param key: The public key object the client offered.
             :param remote_address: The client's IP address.
+            :param connection: The :class:`SshServerConnection` being authenticated, or ``None``.
 
-            :returns: SshAuthResult.SUCCESS if an entry authorizes the key, otherwise DENIED.
+            :returns: SshAuthResult.SUCCESS if an entry authorizes the key, otherwise DENIED.  DENIED also when the
+                      matching entry has restrictions and no ``connection`` was passed to enforce them.
         """
         rtnval = SshAuthResult.DENIED
-        if self.find(key, remote_address) is not None:
-            rtnval = SshAuthResult.SUCCESS
+        entry = self.find(key, remote_address)
+        if entry is not None:
+            if connection is not None:
+                connection.pending_restrictions = entry.restrictions
+                rtnval = SshAuthResult.SUCCESS
+            elif len(entry.restrictions) > 0:
+                # Restrictions that cannot be enforced are not silently dropped: the key is refused (D2).
+                logger.warning("The authorized key %s has restrictions (%s), but no connection was passed to "
+                               "SshAuthorizedKeys.check() to enforce them, so the key is refused.", entry.source,
+                               ", ".join(sorted(entry.restrictions)))
+            else:
+                rtnval = SshAuthResult.SUCCESS
         return rtnval

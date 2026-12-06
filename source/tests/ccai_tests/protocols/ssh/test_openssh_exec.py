@@ -154,6 +154,45 @@ class TestOpenSshExec(OpenSshTestCase):
         return
 
 
+class TestOpenSshChannelRequests(OpenSshTestCase):
+    """
+        W12 S2 matrix (d): the channel APIs S2 added to the client (set_environment_variable, update_environment,
+        send_signal) against sshd.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.client = self.connect()
+        return
+
+    def test_environment_variables_through_the_channel(self):
+        name = ACCEPTED_ENV_PREFIX + "VALUE"
+        other = ACCEPTED_ENV_PREFIX + "OTHER"
+        channel = self.client.connection.open_channel("session", timeout=20)
+        channel.set_environment_variable(name, "from-client")
+        channel.update_environment({other: "second", "CCAI_NOT_ACCEPTED": "dropped"})
+        channel.request_exec('printf "%s|%s|%s" "${}" "${}" "${{CCAI_NOT_ACCEPTED-unset}}"'.format(name, other))
+
+        output = self.read_channel(channel)
+        self.wait_for_exit(channel)
+
+        # sshd ignores variables outside AcceptEnv (the requests want no reply).
+        self.assertEqual(output, b"from-client|second|unset")
+        return
+
+    def test_signal_request(self):
+        _, channel, _ = self.client.exec_command("echo started; exec sleep 30")
+        self.assertEqual(channel.recv(64, timeout=20), b"started\n")
+        started = time.monotonic()
+        channel.send_signal("TERM")
+
+        self.wait_for_exit(channel)
+
+        self.assertEqual(channel.exit_signal, "TERM")
+        self.assertLess(time.monotonic() - started, 20)
+        return
+
+
 class TestOpenSshStdin(OpenSshTestCase):
     """
         Data sent to a command's standard input.
