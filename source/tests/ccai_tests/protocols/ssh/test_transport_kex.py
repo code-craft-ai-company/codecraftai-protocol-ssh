@@ -450,12 +450,14 @@ class TestKexNegotiation(TransportKexTestCase):
         return
 
     def test_known_host_key_type_is_asked_for_first(self):
-        # MYT-219: a host that is recorded with its RSA key must be asked for that key.
+        # MYT-219: a host that is recorded with its RSA key must be asked for that key.  W12 P1 (D60): the ECDSA
+        # host key algorithms are offered to every host, after the other key types.
         self.transport.preferred_host_key_types = ["ssh-rsa"]
         self.transport.send_kex_init()
 
         host_keys = self.offered_lists()[1]
-        self.assertEqual(host_keys, ["rsa-sha2-512", "rsa-sha2-256", "ssh-ed25519"])
+        self.assertEqual(host_keys, ["rsa-sha2-512", "rsa-sha2-256", "ssh-ed25519", "ecdsa-sha2-nistp256",
+                                     "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521"])
         return
 
     def test_known_host_key_type_is_asked_for_first_with_the_legacy_opt_in(self):
@@ -465,7 +467,8 @@ class TestKexNegotiation(TransportKexTestCase):
         self.transport.send_kex_init()
 
         host_keys = self.offered_lists()[1]
-        self.assertEqual(host_keys, ["rsa-sha2-512", "rsa-sha2-256", "ssh-rsa", "ssh-ed25519"])
+        self.assertEqual(host_keys, ["rsa-sha2-512", "rsa-sha2-256", "ssh-rsa", "ssh-ed25519", "ecdsa-sha2-nistp256",
+                                     "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521"])
         return
 
     def test_newkeys_before_the_exchange_is_a_protocol_error(self):

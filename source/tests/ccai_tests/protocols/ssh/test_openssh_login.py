@@ -57,10 +57,9 @@ class TestOpenSshClientKeys(OpenSshTestCase):
         self.assert_logged_in(client)
         return
 
-    @unittest.expectedFailure
     def test_ecdsa_client_key_login(self):
         """
-            P1 ecdsa: the client cannot load or sign with an ECDSA (nistp256) key.
+            W12 P1 ecdsa: the client loads and signs with an ECDSA (nistp256) key.
         """
         client = self.connect(key_label="ecdsa")
         self.assert_logged_in(client)
@@ -162,30 +161,13 @@ class TestOpenSshRsaHostKey(HostKeyPolicyTests, OpenSshTestCase):
 
 class TestOpenSshEcdsaHostKey(HostKeyPolicyTests, OpenSshTestCase):
     """
-        P1 ecdsa: the client asks for an ecdsa-sha2-* host key only when the host is already recorded with an ECDSA
-        key (W12 S1), so the Known and Changed policy tests pass.  A host that is not yet known is not offered
-        ECDSA, so the two tests of an unknown host still fail at algorithm negotiation (pending decision: offer
-        ECDSA host key algorithms to every host).
+        W12 P1 ecdsa (D60): the client offers the ecdsa-sha2-* host key algorithms to every host, so a server with
+        only an ECDSA host key is negotiated with and its key goes through the same policies (known, changed,
+        unknown under RejectPolicy, trust on first use) as the other key types.
     """
     SERVER_OPTIONS = {"host_key_algorithms": ["ecdsa"]}
     HOST_KEY_LABEL = "ecdsa"
     EXPECTED_ALGORITHMS = ("ecdsa-sha2-nistp256",)
-
-    @unittest.expectedFailure
-    def test_host_key_type_is_negotiated(self):
-        """
-            P1 ecdsa: no common host key algorithm.
-        """
-        HostKeyPolicyTests.test_host_key_type_is_negotiated(self)
-        return
-
-    @unittest.expectedFailure
-    def test_reject_policy_refuses_an_unknown_host_key(self):
-        """
-            P1 ecdsa: the connection fails at negotiation, not with SshHostKeyError.
-        """
-        HostKeyPolicyTests.test_reject_policy_refuses_an_unknown_host_key(self)
-        return
 
 
 class TestOpenSshAgentApi(OpenSshTestCase):
@@ -237,10 +219,9 @@ class TestOpenSshAgentAuthentication(OpenSshTestCase):
         self.assertLessEqual(len(agent_process.socket_path), 100, "AF_UNIX socket paths are limited (104 on macOS)")
         return
 
-    @unittest.expectedFailure
     def test_client_authenticates_through_ssh_agent(self):
         """
-            P1 agent-auth: SshClient.connect(allow_agent=True) does not use SSH_AUTH_SOCK.
+            W12 P1 agent-auth: SshClient.connect(allow_agent=True) signs with the agent at SSH_AUTH_SOCK.
         """
         self.start_agent()
 
@@ -250,10 +231,10 @@ class TestOpenSshAgentAuthentication(OpenSshTestCase):
         self.assertEqual((status, stdout), (0, "via-agent\n"))
         return
 
-    @unittest.expectedFailure
     def test_ssh_agent_api_with_an_allow_agent_credential(self):
         """
-            P1 agent-auth: an SshCredential with allow_agent=True (as the sysman credentials use) cannot log in.
+            W12 P1 agent-auth: an SshCredential with allow_agent=True (as the sysman credentials use) logs in through
+            the agent.
         """
         self.start_agent()
         agent = self.new_agent(credential=self.new_credential(key_label=None, allow_agent=True))

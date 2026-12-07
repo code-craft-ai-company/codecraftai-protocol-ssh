@@ -1,6 +1,6 @@
 [project]
 name = "codecraftai-protocol-ssh"
-version = "1.8.0"
+version = "1.9.0"
 description = "Code Craft AI - SSH Protocol"
 readme = "README.rst"
 license = "LicenseRef-CodeCraftAI-Source-Available"
@@ -14,10 +14,9 @@ classifiers = [
 ]
 requires-python = ">=3.10,<4.0"
 dependencies = [
-    "cryptography>=45.0.5,<51.0.0",
-    "codecraftai-foundations>=1.0.0,<2.0.0",
+    "cryptography[ssh]>=45.0.5,<51.0.0",
+    "codecraftai-foundations>=1.5.0,<2.0.0",
     "codecraftai-credentials>=1.0.0,<2.0.0",
-    "codecraftai-interop>=1.0.0,<2.0.0",
     "codecraftai-xmodules>=1.0.0,<2.0.0",
 ]
 
@@ -26,7 +25,10 @@ Repository = "https://github.com/code-craft-ai-company/codecraftai-protocol-ssh"
 Issues = "https://github.com/code-craft-ai-company/codecraftai-protocol-ssh/issues"
 
 [dependency-groups]
-dev = []
+dev = [
+    "codecraftai-testbase>=1.0.0,<2.0.0",
+    "paramiko>=4.0.0,<5.0.0",
+]
 dbio = []
 
 [tool.poetry]

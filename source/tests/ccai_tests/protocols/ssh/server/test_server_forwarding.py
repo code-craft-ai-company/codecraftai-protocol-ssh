@@ -3,8 +3,8 @@
 
     - "direct-tcpip" (local forwards and jumps) with our client: its connection layer's open_channel and the
       SshAgent tunnel API, flow control beyond both windows, half-close, refused and failed destinations.
-    - "tcpip-forward" / "cancel-tcpip-forward" (remote forwards) with a protocol level peer, because our client
-      cannot request remote forwards (P0 recorded it as a client gap; P1 adds it): allocated ports, the
+    - "tcpip-forward" / "cancel-tcpip-forward" (remote forwards) with a protocol level peer (our client's
+      Transport.request_port_forward(), added in W12 P1, is tested in test_client_parity.py): allocated ports, the
       "forwarded-tcpip" channels the server opens, the loopback bind policy, cancel, and every listener closed when
       the forward is cancelled or the connection ends.
 

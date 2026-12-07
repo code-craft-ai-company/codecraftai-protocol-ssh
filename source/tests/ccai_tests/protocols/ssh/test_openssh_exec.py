@@ -6,7 +6,6 @@
     Each test is written against the current client.  A test of something the client lacks is an expected failure
     whose docstring names the P1 item that closes it (w12-paramiko-plan.md).
 """
-import sys
 import time
 import unittest
 
@@ -119,11 +118,10 @@ class TestOpenSshExec(OpenSshTestCase):
         self.assertEqual(fields[2:], ["127.0.0.1", str(self.server.port)])
         return
 
-    @unittest.expectedFailure
     def test_environment_variables_are_sent(self):
         """
-            P1 other: exec_command(environment=...) is accepted but no "env" request is sent (sshd accepts
-            CCAI_TEST_* here with AcceptEnv).
+            W12 P1 (D61): exec_command(environment=...) sends "env" requests (sshd accepts CCAI_TEST_* here with
+            AcceptEnv).
         """
         name = ACCEPTED_ENV_PREFIX + "VALUE"
         _, channel, _ = self.client.exec_command('printf %s "${}"'.format(name), environment={name: "from-client"})
@@ -231,11 +229,10 @@ class TestOpenSshStdin(OpenSshTestCase):
         self.assertEqual(channel.recv_exit_status(), 0)
         return
 
-    @unittest.expectedFailure
     def test_stdin_from_exec_command(self):
         """
-            P1 stdin: exec_command() returns ``None`` for stdin (and for stderr) instead of paramiko's file
-            objects, so the paramiko way of writing to a command does not work.
+            W12 P1 stdin: exec_command() returns paramiko-shaped stdin and stderr files, so the paramiko way of
+            writing to a command works.
         """
         stdin, stdout, stderr = self.client.exec_command("cat")
 
@@ -246,10 +243,9 @@ class TestOpenSshStdin(OpenSshTestCase):
         self.assertEqual(stderr.read(), b"")
         return
 
-    @unittest.expectedFailure
     def test_agent_run_cmd_with_stdin(self):
         """
-            P1 stdin: SshAgent.run_cmd() has no 'stdin' parameter (interop 1.7.0 run_cmd(stdin=)).
+            W12 P1 stdin: SshAgent.run_cmd(stdin=) as interop 1.7.0 has it.
         """
         agent = self.new_agent()
 
@@ -323,11 +319,10 @@ class TestOpenSshPtyAndShell(OpenSshTestCase):
         self.assertEqual(channel.recv_exit_status(), 3)
         return
 
-    # P1 pty/shell: SshSession's interactive start-up stops at the first prompt it sees and does not resynchronise
-    # with the shell.  With macOS bash a second prompt follows, so every reply after it is read one prompt early
-    # (seen on the macos-latest runner: the 'echo $?' read received the command's output too).  P1 replaces the
-    # start-up with a marker handshake; the test then runs on macOS too.
-    @unittest.skipIf(sys.platform == "darwin", "P1 pty/shell: interactive start-up is out of step with macOS bash")
+    # W12 P1 pty/shell: SshSession's interactive start-up used to stop at the first prompt it saw; with macOS bash
+    # a second prompt followed and every reply was read one prompt early.  The start-up is now a marker handshake
+    # (the shell is ready once its prompt follows a marker only the shell's evaluation prints), so the test runs on
+    # macOS too.
     def test_interactive_session_through_the_agent(self):
         agent = self.new_agent()
 
@@ -338,12 +333,10 @@ class TestOpenSshPtyAndShell(OpenSshTestCase):
         self.assertIn("MARK42", stdout)
         return
 
-    @unittest.expectedFailure
     def test_paramiko_style_shell_channel(self):
         """
-            P1 pty/shell: interop drives interactive sessions as transport.open_session(timeout=...),
-            channel.get_pty(), channel.invoke_shell() and channel.sendall(); the client offers invoke_shell() and
-            request_pty() / request_shell() instead, and no Transport.open_session().
+            W12 P1 pty/shell: interop drives interactive sessions as transport.open_session(timeout=...),
+            channel.get_pty(), channel.invoke_shell() and channel.sendall(); the client offers the same API.
         """
         channel = self.client.get_transport().open_session(timeout=20)
         self.track(channel.close)

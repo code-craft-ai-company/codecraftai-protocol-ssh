@@ -40,7 +40,7 @@ logger = getEnhancedLogger()
 
 # Command output is decoded as UTF-8 with this error handler by default.  It keeps bytes that are not valid
 # UTF-8 as lone surrogates, so binary or mis-encoded output never raises and can be re-encoded losslessly.
-# The value matches ``ccai.interop.aspects.DEFAULT_DECODE_ERRORS``; it is defined here so this package does
+# The value matches ``ccai.aspects.aspectscmd.DEFAULT_DECODE_ERRORS``; it is defined here so this package does
 # not need an interop release that has the 'decode_errors' aspect.
 DEFAULT_OUTPUT_DECODE_ERRORS = "surrogateescape"
 
@@ -61,6 +61,36 @@ REGEX_BRACKETED_PASTE_TOGGLE = re.compile(rb"\x1b\[\?2004[hl]")
 
 # Terminal control sequences (CSI and OSC) that a shell on a pty may mix into the reply to a command.
 REGEX_TERMINAL_ESCAPE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+
+
+class RedactedInput(bytes):
+    """
+        The bytes written to the standard input of a remote command, for content that may be a secret (a sudo
+        password, a credentials file).  It behaves as :class:`bytes` for sending, but its ``repr`` and ``str`` show
+        only the length, so the content does not reach a log line, an exception message or the argument values an
+        enhanced traceback prints for each frame.
+    """
+
+    def __repr__(self) -> str:
+        rtnval = "<RedactedInput: %d bytes>" % len(self)
+        return rtnval
+
+    def __str__(self) -> str:
+        rtnval = self.__repr__()
+        return rtnval
+
+
+def create_redacted_input(stdin: str) -> RedactedInput:
+    """
+        Encodes the text for the standard input of a remote command as UTF-8, wrapped so that it is never shown by
+        ``repr`` or ``str``.
+
+        :param stdin: The text to write to the standard input of the command.
+
+        :returns: The encoded text as :class:`RedactedInput`.
+    """
+    rtnval = RedactedInput(stdin.encode("utf-8"))
+    return rtnval
 
 
 def lookup_entry_type(pdir: str, ename: str, finfo: SshSFTPAttributes) -> str:
@@ -324,8 +354,8 @@ def primitive_file_push(ssh_client: SshClient, localpath: str, remotepath: str, 
 
     # Read the entire file - ssh_execute_command handles transmission efficiently
     with open(localpath, "rb") as file:
-        content = file.read()
-        
+        content = RedactedInput(file.read())
+
     status, stdout, stderr = ssh_execute_command(ssh_client, command=cat_cmd, chunk_size=read_size, input=content, decode=False)
     if status != 0:
         errmsg = "Error pushing file={} to remote path.".format(remotepath)
@@ -452,7 +482,9 @@ def ssh_execute_command(ssh_client: SshClient, command: str, pty_params=None,
         :param inactivity_timeout: The timeout for the channel for the ssh transaction.
         :param inactivity_interval: The retry interval to wait for the channel to have data ready.
         :param chunk_size: The size of the chunks that are read during receive operations
-        :param input: Optional data to write to the standard input of the command.
+        :param input: Optional data to write to the standard input of the command.  The write side of the channel
+                      is shut down once it has been sent, so the command sees end-of-file.  Pass a secret as
+                      :class:`RedactedInput` (see :func:`create_redacted_input`) so it is never shown.
         :param decode: If True the output is decoded from UTF-8, otherwise the raw buffers are returned.
         :param decode_errors: The error handler used to decode output that is not valid UTF-8.
 
@@ -490,7 +522,7 @@ def ssh_execute_command(ssh_client: SshClient, command: str, pty_params=None,
         input_length = 0
         if input is not None:
             if isinstance(input, str):
-                input = input.encode()
+                input = RedactedInput(input.encode())
             input_length = len(input)
         input_pos = 0
         input_shutdown = False
@@ -519,9 +551,10 @@ def ssh_execute_command(ssh_client: SshClient, command: str, pty_params=None,
                 start_time = time.time()
                 end_time = start_time + inactivity_timeout
 
-            # If there is data left to send and the send channel is ready
-            # for input, send a chunk from the input buffer 
-            elif input_length > 0 and input_pos < input_length and channel.send_ready():
+            # If there is data left to send and the send channel is ready for input, send a chunk from the input
+            # buffer.  Once the remote end has closed the channel (the command finished without reading all of its
+            # input) nothing more is sent.
+            elif input_length > 0 and input_pos < input_length and not channel.closed and channel.send_ready():
 
                 send_size = chunk_size
                 avail_length = input_length - input_pos
@@ -536,7 +569,7 @@ def ssh_execute_command(ssh_client: SshClient, command: str, pty_params=None,
 
             # If we have written everything there is to write, and writting to the
             # channel has not been shutdown, then shutdown writing.
-            elif input is not None and not input_shutdown and input_pos >= input_length:
+            elif input is not None and not input_shutdown and input_pos >= input_length and not channel.closed:
                 channel.shutdown_write()
                 input_shutdown = True
 

@@ -477,7 +477,35 @@ class SshServerConnectionLayer(SshConnection):
         # the connection closes.
         self.workers = []
         self._workers_lock = threading.Lock()
+        # Client-alive probes sent (want_reply) and not yet answered; only answers to these are accepted.
+        self._outstanding_probes = 0
+        self._probe_lock = threading.Lock()
         return
+
+    def send_client_alive_probe(self):
+        """
+            Sends a keepalive@openssh.com global request that asks for a reply (sshd's client-alive probe).  The
+            client's answer, SSH_MSG_REQUEST_SUCCESS or SSH_MSG_REQUEST_FAILURE, is consumed by dispatch_message.
+
+            :raises: ConnectionError or OSError if the transport cannot send it.
+        """
+        pkt = SshPacket(sshconstants.SSH_MSG_GLOBAL_REQUEST)
+        pkt.add_string(GLOBAL_REQUEST_KEEPALIVE)
+        pkt.add_boolean(True)
+        with self._probe_lock:
+            self._outstanding_probes += 1
+        self.transport.send_packet(pkt)
+        return
+
+    def _take_probe_answer(self) -> bool:
+        """
+            :returns: True if a client-alive probe was waiting for an answer (and is now answered).
+        """
+        with self._probe_lock:
+            rtnval = self._outstanding_probes > 0
+            if rtnval is True:
+                self._outstanding_probes -= 1
+        return rtnval
 
     # ----------------------------------------------------------------------------------------------------------
     # Dispatch
@@ -513,8 +541,12 @@ class SshServerConnectionLayer(SshConnection):
             logger.debug("Ignoring authentication message %s after authentication.", msg_id)
         elif msg_id == sshconstants.SSH_MSG_UNIMPLEMENTED:
             logger.debug("The SSH client answered a message with SSH_MSG_UNIMPLEMENTED.")
+        elif msg_id in (sshconstants.SSH_MSG_REQUEST_SUCCESS, sshconstants.SSH_MSG_REQUEST_FAILURE) and \
+                self._take_probe_answer() is True:
+            # The answer to a client-alive probe; that the client answered is all that matters.
+            logger.debug("The SSH client answered a client-alive probe.")
         else:
-            # RFC 4253 section 11.4.
+            # RFC 4253 section 11.4 (this includes a global request answer nobody asked for).
             self.transport.send_unimplemented(packet)
         return
 

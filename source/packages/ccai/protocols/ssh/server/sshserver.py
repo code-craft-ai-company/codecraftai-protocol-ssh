@@ -288,6 +288,14 @@ class SshServer:
         except OSError:
             # Not every socket type supports it; it only affects latency.
             pass
+        if self.config.tcp_keepalive is True:
+            # sshd's TCPKeepAlive: the operating system probes an idle connection, so a client that vanished
+            # without closing (a half-open connection) is eventually detected and its slot freed.
+            try:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+            except OSError as keepalive_err:
+                logger.debug("SO_KEEPALIVE could not be set on a connection from %s: %s", remote_address[0],
+                             keepalive_err)
 
         with self._connections_lock:
             full = len(self._connections) >= self.config.max_connections

@@ -15,6 +15,7 @@ __credits__ = []
 import logging
 import socket
 import threading
+import time
 
 from typing import Callable, Iterable, List, Optional, Sequence, Tuple
 
@@ -27,6 +28,8 @@ from ccai.protocols.ssh.server.sshserverconfig import SshServerAspects, SshServe
 logger = logging.getLogger(__name__)
 
 DISCONNECT_AUTH_TIMEOUT = "Authentication timeout"
+# sshd's message when ClientAliveCountMax probes went unanswered.
+DISCONNECT_CLIENT_NOT_RESPONDING = "Timeout, client not responding"
 
 
 class SshServerConnection:
@@ -34,7 +37,7 @@ class SshServerConnection:
         Serves one client: a server-role :class:`SshTransport` (its reader thread does all protocol work), the
         authentication protocol, then the connection protocol.  It owns these threads, and every one of them ends
         when the connection closes: the transport reader, the authentication timer (until the user authenticates),
-        one worker per running exec or shell request, the connector and relay threads of forwarded connections,
+        the client-alive prober (when ``client_alive_interval`` is set), one worker per running exec or shell request, the connector and relay threads of forwarded connections,
         and one listener thread per remote forward.
 
         ``restrictions`` are the authorized_keys restrictions of the key the user logged in with ("no-pty",
@@ -94,6 +97,8 @@ class SshServerConnection:
         self._auth_timer = threading.Timer(aspects.auth_timeout, self._auth_timed_out)
         self._auth_timer.name = "ccai-ssh-server-auth-timer-{}".format(self.remote_ip)
         self._auth_timer.daemon = True
+        # Started once the user authenticated, if the aspects set a client-alive interval.
+        self._client_alive_thread = None
         return
 
     @property
@@ -146,6 +151,58 @@ class SshServerConnection:
         self.transport.register_handler(layer.dispatch_message)
         self.transport.register_close_handler(layer.handle_transport_closed)
         self.authenticated.set()
+
+        if self.aspects.client_alive_interval is not None:
+            prober = threading.Thread(target=self._client_alive_loop,
+                                      name="ccai-ssh-server-client-alive-{}".format(self.remote_ip), daemon=True)
+            self._client_alive_thread = prober
+            prober.start()
+        return
+
+    def _client_alive_loop(self):
+        """
+            sshd's ClientAliveInterval / ClientAliveCountMax: when nothing was heard from the client for
+            ``client_alive_interval`` seconds, send a keepalive@openssh.com request that asks for a reply; once
+            ``client_alive_count_max`` probes in a row went unanswered (no message at all arrived since the first
+            of them), disconnect.  This finds a client that vanished without closing its connection.
+        """
+        interval = self.aspects.client_alive_interval
+        count_max = self.aspects.client_alive_count_max
+        transport = self.transport
+        missed = 0
+        # The transport's receive sequence number when the oldest unanswered probe was sent.  A changed number
+        # means the client sent something since then, which is the answer; a counter, unlike timestamps, cannot
+        # miss an answer that arrives within the clock's resolution or before send_packet() returns.
+        probe_seqno = None
+        next_check = interval
+
+        while self.closed.wait(next_check) is False and transport.is_active():
+            if probe_seqno is not None and transport.seqno_in != probe_seqno:
+                missed = 0
+                probe_seqno = None
+
+            if missed == 0:
+                quiet = time.monotonic() - transport.last_receive_time
+                if quiet < interval:
+                    next_check = interval - quiet
+                    continue
+
+            if missed >= count_max:
+                logger.info("Dropping the SSH client %s: %d client-alive probes went unanswered.", self.remote_ip,
+                            missed)
+                transport.close(reason=sshconstants.SSH_DISCONNECT_BY_APPLICATION,
+                                description=DISCONNECT_CLIENT_NOT_RESPONDING)
+                break
+
+            if probe_seqno is None:
+                probe_seqno = transport.seqno_in
+            try:
+                self.connection_layer.send_client_alive_probe()
+            except (ConnectionError, OSError, TimeoutError) as send_err:
+                logger.debug("The client-alive probe to %s could not be sent: %s", self.remote_ip, send_err)
+                break
+            missed += 1
+            next_check = interval
         return
 
     def add_restrictions(self, restrictions: Iterable[str]):
@@ -223,6 +280,8 @@ class SshServerConnection:
         """
         current = threading.current_thread()
         threads = [self.transport, self._auth_timer]
+        if self._client_alive_thread is not None:
+            threads.append(self._client_alive_thread)
         for thread in threads:
             if thread is not current and thread.ident is not None:
                 thread.join(timeout)
@@ -241,6 +300,8 @@ class SshServerConnection:
             :returns: The threads of this connection that are running.
         """
         candidates = [self.transport, self._auth_timer]
+        if self._client_alive_thread is not None:
+            candidates.append(self._client_alive_thread)
         if self.connection_layer is not None:
             with self.connection_layer._workers_lock:
                 candidates.extend(self.connection_layer.workers)

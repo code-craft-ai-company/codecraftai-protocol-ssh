@@ -79,10 +79,10 @@ from ccai_tests.protocols.ssh.server.serverfixture import (
 # The errors a transport reader may raise for bad input: the server maps each to a DISCONNECT reason other than
 # BY_APPLICATION "Closed by server" (SshTransport._disconnect_reason_for), the client closes the connection.
 TRANSPORT_ERRORS = (ProtocolError, IndexError, ValueError, struct.error, ConnectionError)
-# The client role has no DISCONNECT reasons to choose: its reader closes the connection on any error.  Its own
-# deliberate refusals count as documented: SshAuthError (for example too many keyboard-interactive prompts) and the
-# bare Exception its key exchange raises for a host key signature that does not verify or names another algorithm
-# (exactly Exception, so an accidental TypeError or KeyError still fails the property; see needs_decision).
+# The client role's reader closes the connection on any error (with a DISCONNECT reason for a ProtocolError).  Its
+# own deliberate refusals count as documented: SshAuthError (for example too many keyboard-interactive prompts) and,
+# since W12 P1, the typed ProtocolError subclasses its key exchange raises for a host key signature that does not
+# verify or names another algorithm (they used to be bare Exceptions, which this property had to tolerate).
 CLIENT_ERRORS = TRANSPORT_ERRORS + (SshAuthError,)
 # EOFError is how the SFTP client reports an SSH_FX_EOF status.
 CLIENT_SFTP_ERRORS = (SshSFTPError, EOFError, IndexError, ValueError, struct.error)
@@ -222,7 +222,7 @@ class FuzzTestCase(unittest.TestCase):
         return
 
     def assert_client_error(self, error: BaseException):
-        if not (isinstance(error, CLIENT_ERRORS) or type(error) is Exception):
+        if not isinstance(error, CLIENT_ERRORS):
             raise AssertionError("undocumented client error {!r}".format(error)) from error
         return
 

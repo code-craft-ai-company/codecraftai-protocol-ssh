@@ -3,8 +3,8 @@
 
     - Matrix (a): our client's SshSFTPClient against our server with the confined-root filesystem: get, put, reads
       and writes at offsets, transfers beyond the channel window, listdir (several READDIR rounds), stat, lstat,
-      normalize and chdir.  What the client lacks (rename, remove, mkdir, rmdir, chmod, utime) is an expected failure,
-      as in the P0 sshd tests; the server side of each is tested with raw SFTP requests below.
+      normalize and chdir, and (W12 P1) rename, remove, mkdir, rmdir, chmod and utime; the server side of each is
+      also tested with raw SFTP requests below.
     - Every SFTP v3 request and the OpenSSH extensions as raw messages over our client's channel.
     - Negative tests of everything the server parses: requests before INIT, a second INIT, unknown types and
       extensions, truncated requests, trailing bytes, oversized messages, READ and WRITE lengths, bogus and closed
@@ -519,13 +519,12 @@ class TestOwnClientSftp(SftpServerTestCase):
         self.assertEqual(read_file(os.path.join(self.base, "pulled.bin")), content)
         return
 
-    # What the client lacks (P1 sftp-write, as test_openssh_sftp.py records against sshd).  The server side of each
-    # is tested with raw requests in TestSftpRequests.
+    # The client's other changes (W12 P1 sftp-write, as test_openssh_sftp.py tests them against sshd).  The server
+    # side of each is tested with raw requests in TestSftpRequests.
 
-    @unittest.expectedFailure
     def test_rename(self):
         """
-            P1 sftp-write: SshSFTPClient has no rename() (SSH_FXP_RENAME).
+            W12 P1 sftp-write: SshSFTPClient.rename() (SSH_FXP_RENAME).
         """
         write_file(self.in_root("old-name"), b"moved")
         sftp = self.own_sftp(self.start_sftp_server())
@@ -533,10 +532,9 @@ class TestOwnClientSftp(SftpServerTestCase):
         self.assertEqual(read_file(self.in_root("new-name")), b"moved")
         return
 
-    @unittest.expectedFailure
     def test_remove(self):
         """
-            P1 sftp-write: SshSFTPClient has no remove() (SSH_FXP_REMOVE).
+            W12 P1 sftp-write: SshSFTPClient.remove() (SSH_FXP_REMOVE).
         """
         write_file(self.in_root("doomed"), b"gone")
         sftp = self.own_sftp(self.start_sftp_server())
@@ -544,20 +542,18 @@ class TestOwnClientSftp(SftpServerTestCase):
         self.assertFalse(os.path.exists(self.in_root("doomed")))
         return
 
-    @unittest.expectedFailure
     def test_mkdir(self):
         """
-            P1 sftp-write: SshSFTPClient has no mkdir() (SSH_FXP_MKDIR).
+            W12 P1 sftp-write: SshSFTPClient.mkdir() (SSH_FXP_MKDIR).
         """
         sftp = self.own_sftp(self.start_sftp_server())
         sftp.mkdir("/new-dir")
         self.assertTrue(os.path.isdir(self.in_root("new-dir")))
         return
 
-    @unittest.expectedFailure
     def test_rmdir(self):
         """
-            P1 sftp-write: SshSFTPClient has no rmdir() (SSH_FXP_RMDIR).
+            W12 P1 sftp-write: SshSFTPClient.rmdir() (SSH_FXP_RMDIR).
         """
         os.mkdir(self.in_root("old-dir"))
         sftp = self.own_sftp(self.start_sftp_server())
@@ -565,10 +561,10 @@ class TestOwnClientSftp(SftpServerTestCase):
         self.assertFalse(os.path.exists(self.in_root("old-dir")))
         return
 
-    @unittest.expectedFailure
+    @unittest.skipUnless(POSIX_MODES, POSIX_MODES_SKIP)
     def test_chmod_sets_attributes(self):
         """
-            P1 sftp-write: SshSFTPClient has no chmod() / setstat (SSH_FXP_SETSTAT).
+            W12 P1 sftp-write: SshSFTPClient.chmod() / setstat (SSH_FXP_SETSTAT).
         """
         write_file(self.in_root("mode"), b"m")
         sftp = self.own_sftp(self.start_sftp_server())
@@ -576,10 +572,9 @@ class TestOwnClientSftp(SftpServerTestCase):
         self.assertEqual(stat.S_IMODE(os.stat(self.in_root("mode")).st_mode), 0o640)
         return
 
-    @unittest.expectedFailure
     def test_utime_sets_times(self):
         """
-            P1 sftp-write: SshSFTPClient has no utime() / setstat (SSH_FXP_SETSTAT).
+            W12 P1 sftp-write: SshSFTPClient.utime() / setstat (SSH_FXP_SETSTAT).
         """
         write_file(self.in_root("times"), b"t")
         when = int(time.time()) - 86400

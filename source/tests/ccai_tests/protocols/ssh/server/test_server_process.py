@@ -12,7 +12,6 @@ import os
 import re
 import signal
 import subprocess
-import sys
 import time
 import unittest
 
@@ -308,8 +307,7 @@ class TestProcessHandlerPty(ProcessTestCase):
         self.assertEqual((status, stdout), (0, "started\r\n"))
         return
 
-    @unittest.skipIf(sys.platform == "darwin", "P1 pty/shell: SshSession's interactive start-up is out of step with "
-                                               "macOS bash (w12-paramiko-plan.md P1)")
+    # W12 P1: SshSession's interactive start-up is a marker handshake now, so this runs with macOS bash too.
     def test_interactive_session_through_the_agent(self):
         shell = "/bin/bash" if os.path.exists("/bin/bash") else "/bin/sh"
         server = self.start_process_server(shell=shell, login_shell=True)

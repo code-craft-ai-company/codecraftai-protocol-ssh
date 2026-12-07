@@ -2,6 +2,7 @@
 SSH Connection Layer
 """
 import os
+import socket
 import threading
 import logging
 import time
@@ -10,7 +11,7 @@ from collections import deque
 from queue import Empty, Queue
 from typing import Optional, Union
 
-from ccai.errors.exceptions import SemanticError
+from ccai.errors.exceptions import ProtocolError, SemanticError
 
 from ccai.protocols.ssh import sshconstants
 from ccai.protocols.ssh.sshconst import DEFAULT_SSH_TIMEOUT
@@ -29,6 +30,24 @@ WINDOW_WAIT_POLL_INTERVAL = 1.0
 
 # Channel types whose SSH_MSG_CHANNEL_OPEN carries the connect-to and originator addresses (RFC 4254 section 7).
 TCPIP_CHANNEL_KINDS = ("direct-tcpip", "forwarded-tcpip")
+
+# The share of the initial receive window a peer may send beyond the window before the connection is ended with
+# SSH_DISCONNECT_PROTOCOL_ERROR.  OpenSSH allows the same 10% grace ("peer ignored channel window") for peers that
+# are only slightly confused; the data within the grace is kept.
+WINDOW_OVERRUN_GRACE_DIVISOR = 10
+# How often recv_exit_status() checks for the exit status while it waits (paramiko blocks the same way).
+EXIT_STATUS_POLL_INTERVAL = 0.01
+
+# The most "forwarded-tcpip" channels of remote forwards (request_port_forward) that wait to be taken with accept();
+# a server that opens more while none are taken is refused with SSH_OPEN_RESOURCE_SHORTAGE.
+MAX_PENDING_FORWARDED_CHANNELS = 16
+
+# The global requests of remote port forwarding (RFC 4254 section 7.1).
+GLOBAL_REQUEST_TCPIP_FORWARD = "tcpip-forward"
+GLOBAL_REQUEST_CANCEL_TCPIP_FORWARD = "cancel-tcpip-forward"
+
+# The chunk size the file-like reads of a channel (read(), readline()) take from the channel at a time.
+FILE_READ_CHUNK_SIZE = 32768
 
 # Expert hints added to the error when the peer refuses a channel request with SSH_MSG_CHANNEL_FAILURE.
 CHANNEL_REQUEST_FAILURE_HINTS = {
@@ -49,9 +68,26 @@ class SshChannel(threading.Thread):
     """
     def __init__(self, connection, local_id: int):
         super().__init__()
+        self.name = "ccai-ssh-channel-{}".format(local_id)
         self.connection = connection
         self.local_id = local_id
         self.remote_id = None
+        # The channel type and, for a "direct-tcpip" / "forwarded-tcpip" channel, the connect-to and originator
+        # addresses (RFC 4254 section 7).  getpeername() of a channel used as a socket returns 'dest_addr'.
+        self.kind = None
+        self.dest_addr = None
+        self.src_addr = None
+        # The paramiko-style channel timeout (settimeout()): the default wait of recv(), recv_stderr(), read() and
+        # sendall().  When it expires those raise socket.timeout, as paramiko's do.  'None' waits without limit.
+        self._channel_timeout = None
+        # paramiko's set_combine_stderr(): when True, stderr is delivered by recv() together with the data.
+        self.combine_stderr = False
+        # The bytes the peer sent beyond the window, counted against WINDOW_OVERRUN_GRACE_DIVISOR.
+        self._local_window_exceeded = 0
+        # The bytes readline() took from the channel beyond the end of the line; read() / readline() return them
+        # first.  Guarded by '_file_lock'.
+        self._file_buffer = bytearray()
+        self._file_lock = threading.Lock()
         self.max_packet_size = 32768
         # The maximum packet size the peer will accept, from SSH_MSG_CHANNEL_OPEN_CONFIRMATION.
         # RFC 4254 section 5.1: data sent to the peer must not exceed this size.
@@ -300,9 +336,10 @@ class SshChannel(threading.Thread):
 
             :returns: Between 1 and ``size`` bytes, or ``b""`` if the timeout expired or the stream ended (the peer
                       sent EOF or the channel closed; check ``eof_received`` / ``closed`` to tell them apart).
-            :raises: SemanticError if ``size`` is less than 1.
+            :raises: SemanticError if ``size`` is less than 1; socket.timeout when no ``timeout`` is passed and the
+                     channel timeout set with :meth:`settimeout` expires (paramiko's behaviour).
         """
-        data = self._read_stream(self.in_buffer, self._in_pending, self._recv_lock, size, timeout)
+        data = self._read_with_channel_timeout(self.in_buffer, self._in_pending, self._recv_lock, size, timeout)
         return data
 
     def recv_stderr(self, size: int = 1024, timeout: Optional[float] = None) -> bytes:
@@ -316,10 +353,33 @@ class SshChannel(threading.Thread):
                             the stream ends.
 
             :returns: Between 1 and ``size`` bytes, or ``b""`` if the timeout expired or the stream ended.
-            :raises: SemanticError if ``size`` is less than 1.
+            :raises: SemanticError if ``size`` is less than 1; socket.timeout when no ``timeout`` is passed and the
+                     channel timeout set with :meth:`settimeout` expires.
         """
-        data = self._read_stream(self.in_stderr_buffer, self._in_stderr_pending, self._recv_stderr_lock, size,
-                                 timeout)
+        data = self._read_with_channel_timeout(self.in_stderr_buffer, self._in_stderr_pending,
+                                               self._recv_stderr_lock, size, timeout)
+        return data
+
+    def _read_with_channel_timeout(self, stream_buffer: Queue, pending: bytearray, reader_lock: threading.Lock,
+                                   size: int, timeout: Optional[float]) -> bytes:
+        """
+            Reads from one receive stream.  An explicit ``timeout`` keeps the meaning recv() always had (``b""``
+            when it expires); without one the channel timeout of :meth:`settimeout` applies, and its expiry raises
+            socket.timeout as in paramiko, so a caller can tell a stall from the end of the stream.
+
+            :returns: Between 1 and ``size`` bytes, or ``b""`` at the end of the stream (or when an explicit
+                      ``timeout`` expired).
+            :raises: SemanticError, socket.timeout
+        """
+        channel_timeout = self._channel_timeout
+        if timeout is not None or channel_timeout is None:
+            data = self._read_stream(stream_buffer, pending, reader_lock, size, timeout)
+        else:
+            data = self._read_stream(stream_buffer, pending, reader_lock, size, channel_timeout)
+            if len(data) == 0 and self.closed is not True and self.eof_received is not True:
+                err_msg = "No data arrived on SSH channel local_id={} within the channel timeout of {} " \
+                          "seconds.".format(self.local_id, channel_timeout)
+                raise socket.timeout(err_msg)
         return data
 
     def _read_stream(self, stream_buffer: Queue, pending: bytearray, reader_lock: threading.Lock, size: int,
@@ -517,10 +577,25 @@ class SshChannel(threading.Thread):
         self._send_request("pty-req", want_reply=True, data=data.payload, timeout=timeout)
         return
 
-    def resize_pty(self, width: int, height: int, pixel_width: int = 0, pixel_height: int = 0):
+    def resize_pty(self, width: int = 80, height: int = 24, pixel_width: int = 0, pixel_height: int = 0, *,
+                   width_pixels: Optional[int] = None, height_pixels: Optional[int] = None):
         """
-        Send a window-change request.
+            Tells the peer the terminal's new size with a "window-change" request (RFC 4254 section 6.7).  No answer
+            is defined.  The defaults and the ``width_pixels`` / ``height_pixels`` names are those of
+            ``paramiko.Channel.resize_pty``.
+
+            :param width: The width in characters.
+            :param height: The height in rows.
+            :param pixel_width: The width in pixels (0 when unknown).
+            :param pixel_height: The height in pixels (0 when unknown).
+            :param width_pixels: paramiko's name for ``pixel_width``; takes precedence when given.
+            :param height_pixels: paramiko's name for ``pixel_height``; takes precedence when given.
         """
+        if width_pixels is not None:
+            pixel_width = width_pixels
+        if height_pixels is not None:
+            pixel_height = height_pixels
+
         data = SshPacket()
         data.add_uint32(width)
         data.add_uint32(height)
@@ -993,7 +1068,9 @@ class SshChannel(threading.Thread):
         self._charge_local_window(data_length)
 
         if data_length > 0:
-            if data_type_code == sshconstants.SSH_EXTENDED_DATA_STDERR:
+            if data_type_code == sshconstants.SSH_EXTENDED_DATA_STDERR and self.combine_stderr is True:
+                self.in_buffer.put(data)
+            elif data_type_code == sshconstants.SSH_EXTENDED_DATA_STDERR:
                 self.in_stderr_buffer.put(data)
             else:
                 logger.debug("Discarding %d bytes of extended data of unsupported type %d on channel local_id=%s.",
@@ -1048,17 +1125,36 @@ class SshChannel(threading.Thread):
 
     def _charge_local_window(self, data_length: int):
         """
-            Takes received data out of the window we granted the peer.
+            Takes received data out of the window we granted the peer.  Data beyond the window is a protocol
+            violation (RFC 4254 section 5.2).  Like OpenSSH, a peer that overruns the window by up to a tenth of the
+            initial window in total is tolerated (the data is kept, so no output is lost, and the overrun logged);
+            beyond that the connection is ended with SSH_DISCONNECT_PROTOCOL_ERROR, so a server that ignores the
+            window cannot make the client buffer without limit (W12 P1, D63).
 
             :param data_length: The number of bytes received.
+
+            :raises: ProtocolError when the peer's total overrun exceeds the grace.
         """
         with self._window_condition:
+            overrun = data_length - max(self.local_window, 0)
+            if overrun > 0:
+                self._local_window_exceeded += overrun
+            exceeded = self._local_window_exceeded
             self.local_window -= data_length
             local_window = self.local_window
 
-        if local_window < 0:
-            # RFC 4254 section 5.2 allows the extra data to be ignored, but dropping it would silently lose output,
-            # so keep it and record the protocol violation.
+        if overrun > 0:
+            grace = self.window_size // WINDOW_OVERRUN_GRACE_DIVISOR
+            if exceeded > grace:
+                err_msg_lines = [
+                    "The SSH peer ignored the receive window of channel local_id={} remote_id={}.".format(
+                        self.local_id, self.remote_id),
+                    "OVERRUN: {} bytes beyond the window in total (grace {} bytes)".format(exceeded, grace),
+                    "",
+                    "RFC 4254 section 5.2 forbids sending more data than the window allows; the connection is ended",
+                    "with SSH_DISCONNECT_PROTOCOL_ERROR, as OpenSSH ends it.",
+                ]
+                raise ProtocolError(os.linesep.join(err_msg_lines))
             logger.warning("SSH peer overran the receive window of channel local_id=%s remote_id=%s by %d bytes.",
                            self.local_id, self.remote_id, -local_window)
         return
@@ -1127,8 +1223,19 @@ class SshChannel(threading.Thread):
         ready = self.exit_status is not None or self.closed is True
         return ready
 
-    def recv_exit_status(self):
-        return self.exit_status if self.exit_status is not None else -1
+    def recv_exit_status(self) -> int:
+        """
+            Waits for the command's exit status, as ``paramiko.Channel.recv_exit_status``: it returns once the peer
+            reported an exit status or signal, or the channel or the connection closed.
+
+            :returns: The exit status; -1 for a command ended by a signal or a channel that closed without one.
+        """
+        while self.exit_status_ready() is False:
+            if self.connection.transport.active is not True:
+                break
+            time.sleep(EXIT_STATUS_POLL_INTERVAL)
+        rtnval = self.exit_status if self.exit_status is not None else -1
+        return rtnval
 
     def send_ready(self) -> bool:
         """
@@ -1163,6 +1270,405 @@ class SshChannel(threading.Thread):
             self.connection.transport.send_packet(pkt)
         return
 
+    # ----------------------------------------------------------------------------------------------------------
+    # The paramiko.Channel shaped API (W12 P1): the names and defaults interop code written for paramiko uses.
+
+    @property
+    def channel(self) -> "SshChannel":
+        """
+            The channel itself.  :meth:`SshClient.exec_command` returns the channel as its stdout, and paramiko's
+            stdout file has a ``channel`` attribute, so ``stdout.channel.recv_exit_status()`` works with both.
+        """
+        return self
+
+    def get_id(self) -> int:
+        """
+            :returns: The local channel number, as ``paramiko.Channel.get_id``.
+        """
+        rtnval = self.local_id
+        return rtnval
+
+    def get_pty(self, term: str = "vt100", width: int = 80, height: int = 24, width_pixels: int = 0,
+                height_pixels: int = 0, *, timeout: Optional[float] = None):
+        """
+            Asks the peer for a pseudo-terminal, with the signature of ``paramiko.Channel.get_pty``.
+
+            :param term: The terminal type, the TERM value.
+            :param width: The width in characters.
+            :param height: The height in rows.
+            :param width_pixels: The width in pixels (0 when unknown).
+            :param height_pixels: The height in pixels (0 when unknown).
+            :param timeout: The seconds to wait for the answer, ``None`` for the connection's ``channel_timeout``.
+
+            :raises: ConnectionError if the peer refuses, TimeoutError if it does not answer in time.
+        """
+        self.request_pty(term=term, width=width, height=height, pixel_width=width_pixels,
+                         pixel_height=height_pixels, timeout=timeout)
+        return
+
+    def invoke_shell(self, *, timeout: Optional[float] = None):
+        """
+            Starts the user's shell on this channel (``paramiko.Channel.invoke_shell``); usually after
+            :meth:`get_pty`.
+
+            :raises: ConnectionError if the peer refuses, TimeoutError if it does not answer in time.
+        """
+        self.request_shell(timeout=timeout)
+        return
+
+    def exec_command(self, command: Union[str, bytes], *, timeout: Optional[float] = None):
+        """
+            Runs a command on this channel (``paramiko.Channel.exec_command``).
+
+            :raises: ConnectionError if the peer refuses, TimeoutError if it does not answer in time.
+        """
+        self.request_exec(command, timeout=timeout)
+        return
+
+    def invoke_subsystem(self, subsystem: Union[str, bytes], *, timeout: Optional[float] = None):
+        """
+            Starts a subsystem, for example ``sftp``, on this channel (``paramiko.Channel.invoke_subsystem``).
+
+            :raises: ConnectionError if the peer refuses, TimeoutError if it does not answer in time.
+        """
+        self.request_subsystem(subsystem, timeout=timeout)
+        return
+
+    def set_combine_stderr(self, combine: bool) -> bool:
+        """
+            Delivers stderr through :meth:`recv` together with the data from now on (``True``), as
+            ``paramiko.Channel.set_combine_stderr``.  Stderr that already arrived stays with :meth:`recv_stderr`.
+
+            :param combine: True to combine stderr with the data.
+
+            :returns: The previous setting.
+        """
+        rtnval = self.combine_stderr
+        self.combine_stderr = combine is True
+        return rtnval
+
+    def settimeout(self, timeout: Optional[float]):
+        """
+            Sets the channel timeout of ``paramiko.Channel.settimeout``: the default wait of :meth:`recv`,
+            :meth:`recv_stderr`, :meth:`read` and :meth:`sendall`.  When it expires those raise socket.timeout.
+            A ``timeout`` passed to :meth:`recv` itself keeps its own meaning (``b""`` when it expires).
+
+            :param timeout: The seconds to wait, 0 for not at all, ``None`` for without limit.
+
+            :raises: SemanticError for a negative timeout.
+        """
+        if timeout is not None and timeout < 0:
+            raise SemanticError("The channel timeout must not be negative, not {}.".format(timeout))
+        self._channel_timeout = timeout
+        return
+
+    def gettimeout(self) -> Optional[float]:
+        """
+            :returns: The channel timeout set with :meth:`settimeout`.
+        """
+        rtnval = self._channel_timeout
+        return rtnval
+
+    def setblocking(self, blocking: bool):
+        """
+            ``paramiko.Channel.setblocking``: ``False`` is ``settimeout(0)``, ``True`` is ``settimeout(None)``.
+        """
+        self.settimeout(None if blocking else 0.0)
+        return
+
+    def sendall(self, data: Union[bytes, str], *, timeout: Optional[float] = None):
+        """
+            Sends all of ``data`` (``paramiko.Channel.sendall``); :meth:`send` always sends everything, honouring
+            the peer's window.
+
+            :param data: The data; a ``str`` is encoded as UTF-8.
+            :param timeout: The seconds to wait each time the peer's window is exhausted; ``None`` for the channel
+                            timeout of :meth:`settimeout`, or the channel's ``send_timeout`` when none is set.
+
+            :raises: ConnectionError, TimeoutError
+        """
+        if timeout is None:
+            timeout = self._channel_timeout
+        self.send(data, timeout=timeout)
+        return
+
+    def read(self, size: int = -1) -> bytes:
+        """
+            Reads the channel's data like paramiko's stdout file (``stdout.read()``): up to ``size`` bytes, or
+            everything until the end of the stream when ``size`` is negative.
+
+            :param size: The most bytes to return; negative for all of them.
+
+            :returns: The data; ``b""`` at the end of the stream.
+            :raises: socket.timeout when the channel timeout of :meth:`settimeout` expires.
+        """
+        with self._file_lock:
+            data = bytearray(self._file_buffer)
+            self._file_buffer.clear()
+            while size < 0 or len(data) < size:
+                wanted = FILE_READ_CHUNK_SIZE
+                if size >= 0:
+                    wanted = size - len(data)
+                chunk = self.recv(wanted)
+                if len(chunk) == 0:
+                    break
+                data.extend(chunk)
+        rtnval = bytes(data)
+        return rtnval
+
+    def readline(self) -> str:
+        """
+            Reads one line of the channel's data like paramiko's text-mode stdout file: decoded as UTF-8 (invalid
+            bytes replaced) and with its line ending kept.
+
+            :returns: The line; ``""`` at the end of the stream.
+            :raises: socket.timeout when the channel timeout of :meth:`settimeout` expires.
+        """
+        with self._file_lock:
+            while b"\n" not in self._file_buffer:
+                chunk = self.recv(FILE_READ_CHUNK_SIZE)
+                if len(chunk) == 0:
+                    break
+                self._file_buffer.extend(chunk)
+
+            end = self._file_buffer.find(b"\n")
+            if end < 0:
+                end = len(self._file_buffer)
+            else:
+                end += 1
+            line = bytes(self._file_buffer[:end])
+            del self._file_buffer[:end]
+        rtnval = line.decode("utf-8", errors="replace")
+        return rtnval
+
+    def readlines(self) -> list:
+        """
+            :returns: The remaining lines of the channel's data (see :meth:`readline`).
+        """
+        rtnval = []
+        while True:
+            line = self.readline()
+            if line == "":
+                break
+            rtnval.append(line)
+        return rtnval
+
+
+class SshChannelStdinFile:
+    """
+        The stdin of :meth:`SshClient.exec_command`, shaped like paramiko's ``ChannelStdinFile``: ``write()`` sends
+        to the command, ``close()`` sends EOF (``shutdown_write``), ``channel`` is the channel.  What is written is
+        never logged or shown in a ``repr``.
+    """
+
+    def __init__(self, channel: SshChannel):
+        self.channel = channel
+        self.closed = False
+        return
+
+    def write(self, data: Union[bytes, str]) -> int:
+        """
+            Sends ``data`` to the command's standard input.
+
+            :param data: The data; a ``str`` is encoded as UTF-8.
+
+            :returns: The number of bytes sent.
+            :raises: ConnectionError, TimeoutError; ValueError after :meth:`close`.
+        """
+        if self.closed is True:
+            raise ValueError("The stdin of the SSH channel has been closed.")
+        if isinstance(data, str):
+            data = data.encode("utf-8")
+        self.channel.sendall(data)
+        rtnval = len(data)
+        return rtnval
+
+    def writelines(self, lines):
+        """
+            Writes each item of ``lines`` with :meth:`write`.
+        """
+        for line in lines:
+            self.write(line)
+        return
+
+    def flush(self):
+        """
+            Nothing to do: :meth:`write` has already sent the data.
+        """
+        return
+
+    def close(self):
+        """
+            Sends EOF to the command (SSH_MSG_CHANNEL_EOF); the channel stays open for its output.
+        """
+        if self.closed is False:
+            self.closed = True
+            self.channel.shutdown_write()
+        return
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.close()
+        return False
+
+    def __repr__(self) -> str:
+        rtnval = "SshChannelStdinFile(channel={}, closed={})".format(self.channel.local_id, self.closed)
+        return rtnval
+
+
+class SshChannelStderrFile:
+    """
+        The stderr of :meth:`SshClient.exec_command`, shaped like paramiko's ``ChannelStderrFile``: ``read()``
+        returns bytes, ``readline()`` text, ``channel`` is the channel.
+    """
+
+    def __init__(self, channel: SshChannel):
+        self.channel = channel
+        self._buffer = bytearray()
+        self._lock = threading.Lock()
+        return
+
+    def read(self, size: int = -1) -> bytes:
+        """
+            Reads up to ``size`` bytes of stderr, or all of it until the end of the stream when ``size`` is
+            negative.
+
+            :raises: socket.timeout when the channel timeout expires.
+        """
+        with self._lock:
+            data = bytearray(self._buffer)
+            self._buffer.clear()
+            while size < 0 or len(data) < size:
+                wanted = FILE_READ_CHUNK_SIZE
+                if size >= 0:
+                    wanted = size - len(data)
+                chunk = self.channel.recv_stderr(wanted)
+                if len(chunk) == 0:
+                    break
+                data.extend(chunk)
+        rtnval = bytes(data)
+        return rtnval
+
+    def readline(self) -> str:
+        """
+            Reads one line of stderr, decoded as UTF-8 with its line ending kept; ``""`` at the end.
+
+            :raises: socket.timeout when the channel timeout expires.
+        """
+        with self._lock:
+            while b"\n" not in self._buffer:
+                chunk = self.channel.recv_stderr(FILE_READ_CHUNK_SIZE)
+                if len(chunk) == 0:
+                    break
+                self._buffer.extend(chunk)
+            end = self._buffer.find(b"\n")
+            end = len(self._buffer) if end < 0 else end + 1
+            line = bytes(self._buffer[:end])
+            del self._buffer[:end]
+        rtnval = line.decode("utf-8", errors="replace")
+        return rtnval
+
+    def readlines(self) -> list:
+        """
+            :returns: The remaining lines of stderr.
+        """
+        rtnval = []
+        while True:
+            line = self.readline()
+            if line == "":
+                break
+            rtnval.append(line)
+        return rtnval
+
+    def __repr__(self) -> str:
+        rtnval = "SshChannelStderrFile(channel={})".format(self.channel.local_id)
+        return rtnval
+
+
+class SshChannelSocket:
+    """
+        A channel seen as a connected socket, so an SSH connection can run over a "direct-tcpip" channel of a jump
+        host: :class:`SshTransport` reads with ``recv(n)`` (``b""`` at the end of the stream), writes with
+        ``sendall()``, bounds its last writes with ``settimeout()`` and wakes its reader with ``shutdown()``.
+        :meth:`SshClient.connect` wraps a channel passed as ``sock`` in one.
+    """
+
+    def __init__(self, channel: SshChannel):
+        self.channel = channel
+        self._timeout = None
+        return
+
+    def recv(self, size: int) -> bytes:
+        """
+            :returns: Up to ``size`` bytes; ``b""`` once the channel ended.
+            :raises: socket.timeout when a timeout set with :meth:`settimeout` expires first.
+        """
+        timeout = self._timeout
+        data = self.channel.recv(size, timeout=timeout)
+        if len(data) == 0 and timeout is not None and self.channel.closed is not True and \
+                self.channel.eof_received is not True:
+            raise socket.timeout("No data arrived on the SSH channel within {} seconds.".format(timeout))
+        return data
+
+    def sendall(self, data: bytes):
+        """
+            Sends all of ``data`` on the channel.
+
+            :raises: ConnectionError (an OSError, as a socket raises) when the channel is closed, TimeoutError.
+        """
+        self.channel.send(data, timeout=self._timeout)
+        return
+
+    def send(self, data: bytes) -> int:
+        """
+            :returns: The number of bytes sent: all of them.
+        """
+        rtnval = self.channel.send(data, timeout=self._timeout)
+        return rtnval
+
+    def settimeout(self, timeout: Optional[float]):
+        self._timeout = timeout
+        return
+
+    def gettimeout(self) -> Optional[float]:
+        return self._timeout
+
+    def getpeername(self) -> tuple:
+        """
+            :returns: The address the channel connects to, ``("0.0.0.0", 0)`` when it has none.
+        """
+        rtnval = self.channel.dest_addr if self.channel.dest_addr is not None else ("0.0.0.0", 0)
+        return rtnval
+
+    def shutdown(self, how: int):
+        """
+            ``SHUT_WR`` sends EOF; ``SHUT_RD`` / ``SHUT_RDWR`` close the channel and wake a reader blocked in
+            :meth:`recv`, as a socket shutdown wakes one.
+        """
+        if how == socket.SHUT_WR:
+            self.channel.shutdown_write()
+        else:
+            self.close()
+        return
+
+    def close(self):
+        """
+            Closes the channel and wakes a blocked reader.  Safe to call more than once.
+        """
+        try:
+            if self.channel.closed is not True:
+                self.channel.close()
+        finally:
+            self.channel._signal_end_of_stream()
+        return
+
+    def __repr__(self) -> str:
+        rtnval = "SshChannelSocket(channel={}, dest_addr={})".format(self.channel.local_id, self.channel.dest_addr)
+        return rtnval
+
+
 class SshConnection:
     """
     Handles multiplexing of channels.
@@ -1175,10 +1681,17 @@ class SshConnection:
         # The default number of seconds 'open_channel' waits for the peer to confirm a channel (the meaning of
         # paramiko's 'channel_timeout').  'None' waits for as long as the transport is open.
         self.channel_timeout = DEFAULT_SSH_TIMEOUT
-        
-        # Register as handler (Assuming Transport supports it, or we manually pump)
-        # For now, we assume Transport calls dispatch_message
-        
+        # Our want-reply global requests waiting for SSH_MSG_REQUEST_SUCCESS / FAILURE, oldest first (RFC 4254
+        # section 4: the peer answers them in order).  '_global_request_lock' keeps the queue in wire order.
+        self._pending_global_requests = deque()
+        self._global_request_lock = threading.Lock()
+        self._global_condition = threading.Condition(threading.Lock())
+        # The client's remote forwards (request_port_forward): bound port -> (requested address, handler).
+        self._requested_forwards = {}
+        # The "forwarded-tcpip" channels the server opened for a remote forward without a handler, for accept().
+        self._accept_queue = Queue(maxsize=MAX_PENDING_FORWARDED_CHANNELS)
+        return
+
     def dispatch_message(self, packet: SshPacket):
         bytes_copy = packet.payload[:] 
         msg_id = bytes_copy[0]
@@ -1261,6 +1774,12 @@ class SshConnection:
             if chan is not None:
                 chan.handle_request(request_type, want_reply, packet)
 
+        elif msg_id == sshconstants.SSH_MSG_REQUEST_SUCCESS or msg_id == sshconstants.SSH_MSG_REQUEST_FAILURE:
+            self.handle_global_request_reply(msg_id == sshconstants.SSH_MSG_REQUEST_SUCCESS, bytes(packet.remaining))
+
+        elif msg_id == sshconstants.SSH_MSG_CHANNEL_OPEN:
+            self.handle_channel_open(packet)
+
         elif msg_id == sshconstants.SSH_MSG_GLOBAL_REQUEST:
             request_name = packet.get_string().decode('ascii', errors='replace')
             want_reply = packet.get_boolean()
@@ -1300,6 +1819,270 @@ class SshConnection:
 
         for chan in channels:
             chan.handle_transport_closed()
+
+        # Wake the threads that wait for the answer to a global request.
+        with self._global_condition:
+            self._global_condition.notify_all()
+        return
+
+    # ----------------------------------------------------------------------------------------------------------
+    # Global requests (RFC 4254 section 4)
+
+    def global_request(self, kind: str, data: Optional[Union[bytes, bytearray]] = None, wait: bool = True, *,
+                       timeout: Optional[float] = None) -> Optional[SshPacket]:
+        """
+            Sends SSH_MSG_GLOBAL_REQUEST, shaped like ``paramiko.Transport.global_request``.
+
+            :param kind: The request name, for example ``tcpip-forward``.
+            :param data: The request-specific data, already SSH-encoded.
+            :param wait: True to ask for a reply and wait for it; False to send it without one.
+            :param timeout: The seconds to wait for the reply, ``None`` for the connection's ``channel_timeout``.
+
+            :returns: For ``wait=True``: the reply's request-specific data as an :class:`SshPacket` when the peer
+                      answered SSH_MSG_REQUEST_SUCCESS, ``None`` when it answered SSH_MSG_REQUEST_FAILURE.
+                      ``None`` for ``wait=False``.
+            :raises: ConnectionError if the transport closes first, TimeoutError if the peer does not answer in
+                     time, SemanticError if called on the transport's reader thread with ``wait=True``.
+        """
+        pkt = SshPacket(sshconstants.SSH_MSG_GLOBAL_REQUEST)
+        pkt.add_string(kind)
+        pkt.add_boolean(wait is True)
+        if data is not None:
+            pkt.add_bytes(data)
+
+        if wait is not True:
+            self.transport.send_packet(pkt)
+            return None
+
+        if threading.current_thread() is self.transport:
+            raise SemanticError("global_request(wait=True) cannot be called on the SSH transport's reader thread, "
+                                "which is the thread that delivers the reply.")
+
+        wait_timeout = timeout
+        if wait_timeout is None:
+            wait_timeout = self.channel_timeout
+
+        pending = {"kind": kind, "answered": False, "succeeded": None, "data": None}
+        with self._global_request_lock:
+            with self._global_condition:
+                self._pending_global_requests.append(pending)
+            try:
+                self.transport.send_packet(pkt)
+            except Exception:
+                # Nothing was sent, so no reply will come; keep the queue aligned with the peer's replies.
+                with self._global_condition:
+                    self._pending_global_requests.remove(pending)
+                raise
+
+        with self._global_condition:
+            wait_start = time.monotonic()
+            while pending["answered"] is False:
+                if self.transport.active is not True:
+                    raise ConnectionError("The SSH transport closed before the peer answered the '{}' global "
+                                          "request.".format(kind))
+                wait_time = WINDOW_WAIT_POLL_INTERVAL
+                if wait_timeout is not None:
+                    remaining = wait_timeout - (time.monotonic() - wait_start)
+                    if remaining <= 0:
+                        # The entry stays queued so a late reply is matched to it and not to the next request.
+                        raise TimeoutError("The SSH peer did not answer the '{}' global request within {} "
+                                           "seconds.".format(kind, wait_timeout))
+                    wait_time = min(wait_time, remaining)
+                self._global_condition.wait(timeout=wait_time)
+
+        rtnval = None
+        if pending["succeeded"] is True:
+            rtnval = SshPacket(payload=pending["data"])
+        return rtnval
+
+    def handle_global_request_reply(self, succeeded: bool, data: bytes):
+        """
+            Handles SSH_MSG_REQUEST_SUCCESS / SSH_MSG_REQUEST_FAILURE: the reply to our oldest want-reply global
+            request.  A reply that answers nothing is ignored, as OpenSSH ignores it.
+
+            :param succeeded: True for SSH_MSG_REQUEST_SUCCESS.
+            :param data: The request-specific data of a success reply.
+        """
+        with self._global_condition:
+            pending = None
+            if len(self._pending_global_requests) > 0:
+                pending = self._pending_global_requests.popleft()
+                pending["succeeded"] = succeeded
+                pending["data"] = data
+                pending["answered"] = True
+                self._global_condition.notify_all()
+
+        if pending is None:
+            logger.debug("Ignoring a global request reply (success=%s): no request is waiting for one.", succeeded)
+        return
+
+    # ----------------------------------------------------------------------------------------------------------
+    # Remote port forwarding (RFC 4254 section 7.1)
+
+    def request_port_forward(self, address: str, port: int, handler=None, *,
+                             timeout: Optional[float] = None) -> int:
+        """
+            Asks the server to listen on ``address``:``port`` and forward the connections it accepts to this client
+            ("tcpip-forward"), as ``paramiko.Transport.request_port_forward``.  Each forwarded connection arrives as
+            a "forwarded-tcpip" channel: passed to ``handler(channel, (origin_addr, origin_port), (server_addr,
+            server_port))`` when one is given (it runs on the transport's reader thread, so it must not block or
+            open channels), otherwise queued for :meth:`accept`.
+
+            :param address: The address the server listens on, for example ``127.0.0.1``.
+            :param port: The port; 0 lets the server choose one.
+            :param handler: An optional callable for the forwarded channels.
+            :param timeout: The seconds to wait for the reply, ``None`` for the connection's ``channel_timeout``.
+
+            :returns: The port the server listens on.
+            :raises: ConnectionError if the server refuses the forward, TimeoutError, ProtocolError if a success
+                     reply to port 0 carries no valid port.
+        """
+        data = SshPacket()
+        data.add_string(address)
+        data.add_uint32(port)
+
+        reply = self.global_request(GLOBAL_REQUEST_TCPIP_FORWARD, bytes(data.payload), wait=True, timeout=timeout)
+        if reply is None:
+            err_msg_lines = [
+                "The SSH server refused the remote port forward (tcpip-forward).",
+                "LISTEN: {}:{}".format(address, port),
+                "",
+                "The server may not allow remote forwarding for this user (sshd_config 'AllowTcpForwarding' or",
+                "'PermitListen'), or the port may be in use.",
+            ]
+            raise ConnectionError(os.linesep.join(err_msg_lines))
+
+        bound_port = port
+        if port == 0:
+            # RFC 4254 section 7.1: the reply to port 0 carries the port the server allocated.
+            if len(reply.remaining) != 4:
+                raise ProtocolError("The SSH server's reply to a tcpip-forward request for port 0 does not carry "
+                                    "the allocated port as one uint32.")
+            bound_port = reply.get_uint32()
+            if bound_port < 1 or bound_port > 65535:
+                raise ProtocolError("The SSH server allocated port {} for a remote forward.".format(bound_port))
+
+        with self.lock:
+            self._requested_forwards[bound_port] = (address, handler)
+        return bound_port
+
+    def cancel_port_forward(self, address: str, port: int, *, timeout: Optional[float] = None):
+        """
+            Asks the server to stop a remote forward ("cancel-tcpip-forward"), as
+            ``paramiko.Transport.cancel_port_forward``.  Channels already opened for it are not affected.
+
+            :param address: The address the forward was requested on.
+            :param port: The port the server listens on (the one :meth:`request_port_forward` returned).
+            :param timeout: The seconds to wait for the reply.
+        """
+        with self.lock:
+            self._requested_forwards.pop(port, None)
+
+        data = SshPacket()
+        data.add_string(address)
+        data.add_uint32(port)
+        reply = self.global_request(GLOBAL_REQUEST_CANCEL_TCPIP_FORWARD, bytes(data.payload), wait=True,
+                                    timeout=timeout)
+        if reply is None:
+            logger.debug("The SSH server refused to cancel the remote forward on %s:%s.", address, port)
+        return
+
+    def accept(self, timeout: Optional[float] = None) -> Optional[SshChannel]:
+        """
+            Takes the next "forwarded-tcpip" channel of a remote forward, as ``paramiko.Transport.accept``.
+
+            :param timeout: The seconds to wait, ``None`` for without limit.
+
+            :returns: The channel, or ``None`` if none arrived in time.
+        """
+        try:
+            rtnval = self._accept_queue.get(timeout=timeout)
+        except Empty:
+            rtnval = None
+        return rtnval
+
+    def handle_channel_open(self, packet: SshPacket):
+        """
+            Handles an SSH_MSG_CHANNEL_OPEN from the server.  Only a "forwarded-tcpip" channel for a remote forward
+            this client requested is accepted (RFC 4254 section 7.2); anything else ("session", "x11",
+            "auth-agent@openssh.com", "direct-tcpip", a forward that was never requested) is refused with
+            SSH_MSG_CHANNEL_OPEN_FAILURE, as the RFC requires, instead of being left unanswered.
+
+            :param packet: The message, positioned after its message number.
+
+            :raises: ProtocolError for a malformed message (trailing bytes, or a maximum packet size of 0).
+        """
+        kind = packet.get_string().decode("ascii", errors="replace")
+        sender_channel = packet.get_uint32()
+        initial_window = packet.get_uint32()
+        max_packet = packet.get_uint32()
+
+        if kind != "forwarded-tcpip":
+            # The type-specific data of other kinds is not parsed: the open is refused either way.
+            self._send_open_failure(sender_channel, sshconstants.SSH_OPEN_ADMINISTRATIVELY_PROHIBITED,
+                                    "This client does not accept '{}' channels.".format(kind[:64]))
+            return
+
+        connected_address = packet.get_string().decode("utf-8", errors="replace")
+        connected_port = packet.get_uint32()
+        originator_address = packet.get_string().decode("utf-8", errors="replace")
+        originator_port = packet.get_uint32()
+        if len(packet.remaining) != 0:
+            raise ProtocolError("The SSH server's forwarded-tcpip channel open has trailing bytes.")
+        if max_packet == 0:
+            raise ProtocolError("The SSH server opened a forwarded-tcpip channel with a maximum packet size of 0.")
+
+        with self.lock:
+            forward = self._requested_forwards.get(connected_port)
+
+        if forward is None:
+            # Like OpenSSH, a connection for a port that was never forwarded is refused.
+            self._send_open_failure(sender_channel, sshconstants.SSH_OPEN_ADMINISTRATIVELY_PROHIBITED,
+                                    "No remote forward was requested for this port.")
+            return
+
+        _, handler = forward
+        if handler is None and self._accept_queue.full():
+            self._send_open_failure(sender_channel, sshconstants.SSH_OPEN_RESOURCE_SHORTAGE,
+                                    "Too many forwarded connections are waiting to be accepted.")
+            return
+
+        with self.lock:
+            local_id = self.next_channel_id
+            self.next_channel_id += 1
+            chan = SshChannel(self, local_id)
+            chan.kind = kind
+            chan.dest_addr = (connected_address, connected_port)
+            chan.src_addr = (originator_address, originator_port)
+            chan.remote_id = sender_channel
+            chan.remote_window = initial_window
+            chan.remote_max_packet_size = max_packet
+            chan.active = True
+            self.channels[local_id] = chan
+
+        confirmation = SshPacket(sshconstants.SSH_MSG_CHANNEL_OPEN_CONFIRMATION)
+        confirmation.add_uint32(sender_channel)
+        confirmation.add_uint32(local_id)
+        confirmation.add_uint32(chan.window_size)
+        confirmation.add_uint32(chan.max_packet_size)
+        self.transport.send_packet(confirmation)
+
+        if handler is not None:
+            handler(chan, (originator_address, originator_port), (connected_address, connected_port))
+        else:
+            self._accept_queue.put(chan)
+        return
+
+    def _send_open_failure(self, recipient: int, reason_code: int, description: str):
+        """
+            Refuses a channel the server opened (SSH_MSG_CHANNEL_OPEN_FAILURE, RFC 4254 section 5.1).
+        """
+        pkt = SshPacket(sshconstants.SSH_MSG_CHANNEL_OPEN_FAILURE)
+        pkt.add_uint32(recipient)
+        pkt.add_uint32(reason_code)
+        pkt.add_string(description)
+        pkt.add_string("")
+        self.transport.send_packet(pkt)
         return
 
     def _find_channel(self, local_id: int) -> Optional[SshChannel]:
@@ -1359,8 +2142,11 @@ class SshConnection:
             local_id = self.next_channel_id
             self.next_channel_id += 1
             chan = SshChannel(self, local_id)
+            chan.kind = kind
+            chan.dest_addr = dest_addr
+            chan.src_addr = src_addr
             self.channels[local_id] = chan
-            
+
         pkt = SshPacket(sshconstants.SSH_MSG_CHANNEL_OPEN)
         pkt.add_string(kind)
         pkt.add_uint32(local_id)

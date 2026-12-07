@@ -5,10 +5,17 @@ import os
 import socket
 import logging
 
-from ccai.errors.exceptions import NotSupportedError
+from ccai.errors.exceptions import NotSupportedError, ProtocolError
 
 from ccai.protocols.ssh.sshtransport import SshTransport
-from ccai.protocols.ssh.sshconnection import SshConnection
+from ccai.protocols.ssh.sshconnection import (
+    SshChannel,
+    SshChannelSocket,
+    SshChannelStderrFile,
+    SshChannelStdinFile,
+    SshConnection
+)
+from ccai.protocols.ssh.sshagentclient import SshAgentClient, SshAgentError
 from ccai.protocols.ssh.sshsftp import SshSFTPClient
 from ccai.protocols.ssh.sshauth import SshAuthAgent, SshAuthError
 from ccai.protocols.ssh.sshhostkeys import (
@@ -26,8 +33,8 @@ from ccai.protocols.ssh.sshkeys import load_private_key_file
 logger = logging.getLogger(__name__)
 
 # The private key files that are tried, in order, when 'look_for_keys' is set and nothing else authenticated.
-# Only the key types this client implements are listed.
-DISCOVERABLE_KEY_FILENAMES = ("id_ed25519", "id_rsa")
+# Only the key types this client implements are listed (id_ecdsa since W12 P1, D60).
+DISCOVERABLE_KEY_FILENAMES = ("id_ed25519", "id_ecdsa", "id_rsa")
 
 
 class AutoAddPolicy:
@@ -196,7 +203,7 @@ class SshClient:
         raise SshHostKeyError(err_msg)
 
     def connect(self, hostname, port=22, username=None, password=None, pkey=None,
-                key_filename=None, timeout=None, allow_agent=True, look_for_keys=True,
+                key_filename=None, timeout=None, allow_agent=False, look_for_keys=True,
                 compress=False, sock=None, gss_auth=False, gss_kex=False,
                 gss_deleg_creds=False, gss_host=None, banner_timeout=None,
                 auth_timeout=None, channel_timeout=None, disabled_algorithms=None,
@@ -205,22 +212,26 @@ class SshClient:
             Connects to an SSH server and authenticates.
 
             Authentication is attempted in this order until one method succeeds: the private key ``pkey``, the
-            private key files named by ``key_filename``, the ``password``, and, when ``look_for_keys`` is set,
-            the user's ``~/.ssh/id_ed25519`` and ``~/.ssh/id_rsa``.  When none of these is given the 'none'
-            method is tried.  Authentication through an ssh-agent, GSS-API and compression are not implemented.
+            private key files named by ``key_filename``, the keys of the ssh-agent at ``SSH_AUTH_SOCK`` when
+            ``allow_agent`` is True, the ``password``, and, when ``look_for_keys`` is set, the user's
+            ``~/.ssh/id_ed25519``, ``~/.ssh/id_ecdsa`` and ``~/.ssh/id_rsa``.  When none of these is given the
+            'none' method is tried.  GSS-API and compression are not implemented.
 
             :param hostname: The host to connect to; also the name the server's host key is looked up under.
             :param port: The port of the SSH service.
             :param username: The user to authenticate as.
             :param password: The password of the user.  It is also tried as the passphrase of an encrypted
                              private key file when no ``passphrase`` is given.
-            :param pkey: A private key, an :class:`SshRSAKey` or :class:`SshEd25519Key`.
+            :param pkey: A private key, an :class:`SshRSAKey`, :class:`SshEd25519Key` or :class:`SshECDSAKey`.
             :param key_filename: The path, or a list of paths, of private key files (OpenSSH or PEM format).
             :param timeout: The timeout in seconds for establishing the TCP connection.
-            :param allow_agent: Accepted for compatibility with paramiko; ssh-agent is not implemented.
+            :param allow_agent: If True, the keys of the ssh-agent named by ``SSH_AUTH_SOCK`` are tried.  Unlike
+                                paramiko the default is False: an agent is only used when the caller opts in.
             :param look_for_keys: If True, try the user's default private key files as a last resort.
             :param compress: Accepted for compatibility with paramiko; compression is not implemented.
-            :param sock: An already connected socket (or socket-like object) to use instead of connecting.
+            :param sock: An already connected socket (or socket-like object) to use instead of connecting: for
+                         example an :class:`SshChannel` of a "direct-tcpip" channel through a jump host, or an
+                         :class:`SshProxyCommand`.  The host key is verified as for a direct connection.
             :param gss_auth: GSS-API authentication is not implemented; True raises NotSupportedError.
             :param gss_kex: GSS-API key exchange is not implemented; True raises NotSupportedError.
             :param gss_deleg_creds: Not used.
@@ -248,6 +259,9 @@ class SshClient:
             raise NotSupportedError(err_msg)
 
         # 1. Create Socket if not provided
+        if isinstance(sock, SshChannel):
+            # A channel of another connection (a jump host) carries this one: give the transport a socket view.
+            sock = SshChannelSocket(sock)
         if sock is None:
             sock = socket.create_connection((hostname, port), timeout=timeout)
             if timeout is not None:
@@ -302,10 +316,11 @@ class SshClient:
 
         try:
             self._authenticate(auth_agent, hostname, username, password, pkey, key_filename, passphrase,
-                               allow_agent, look_for_keys)
-        except Exception as e:
+                               allow_agent, look_for_keys, auth_timeout)
+        except BaseException:
+            # SemanticError / ConfigurationError included: the connection is closed and the error propagates.
             self.close()
-            raise e
+            raise
 
         # 5. Start the connection layer and route subsequent packets to it.
         self.connection = SshConnection(self.transport)
@@ -315,10 +330,13 @@ class SshClient:
         self.transport.register_handler(self.connection.dispatch_message)
         # When the transport goes away, for whatever reason, the channels' readers must be woken.
         self.transport.register_close_handler(self.connection.handle_transport_closed)
+        # The paramiko-shaped transport methods (open_session, request_port_forward, ...) use the connection
+        # layer, and keepalives may be sent from now on.
+        self.transport.attach_connection(self.connection)
         return
 
     def _authenticate(self, auth_agent, hostname, username, password, pkey, key_filename, passphrase,
-                      allow_agent, look_for_keys):
+                      allow_agent, look_for_keys, agent_timeout=None):
         """
             Tries the authentication methods the caller supplied until one succeeds.
 
@@ -329,8 +347,10 @@ class SshClient:
             :param pkey: A private key object, or ``None``.
             :param key_filename: A private key file path, a list of them, or ``None``.
             :param passphrase: The passphrase of the private key files, or ``None``.
-            :param allow_agent: The caller's 'allow_agent', only used to explain a failure.
+            :param allow_agent: If True, the keys of the ssh-agent at ``SSH_AUTH_SOCK`` are tried after the
+                                explicit keys.
             :param look_for_keys: If True, the user's default private key files are tried last.
+            :param agent_timeout: The seconds each ssh-agent request may take, ``None`` for the default.
 
             :raises: SshAuthError when no method succeeded; errors loading an explicitly named key file
                      (OSError, ValueError, TypeError) are raised as they are.
@@ -362,7 +382,13 @@ class SshClient:
                 # The server refused this key; the remaining methods may still succeed.
                 attempts.append("publickey ({}, {}): {}".format(source, key.get_name(), auth_err))
 
-        # 2. The password.
+        # 2. The keys of the ssh-agent, only when the caller opted in.
+        if allow_agent is True:
+            authenticated = self._authenticate_with_agent(auth_agent, username, attempts, agent_timeout)
+            if authenticated is True:
+                return
+
+        # 3. The password.
         if password:
             try:
                 auth_agent.authenticate_password(username, password)
@@ -371,7 +397,7 @@ class SshClient:
                 # The server refused the password; discovered keys may still succeed.
                 attempts.append("password: {}".format(auth_err))
 
-        # 3. The user's default key files.
+        # 4. The user's default key files.
         if look_for_keys is True:
             for source, key in self._discover_keys(passphrase):
                 try:
@@ -381,7 +407,7 @@ class SshClient:
                     # The server refused this key; the next one may still succeed.
                     attempts.append("publickey ({}, {}): {}".format(source, key.get_name(), auth_err))
 
-        # 4. Nothing to offer: the 'none' method succeeds on servers that require no authentication, and
+        # 5. Nothing to offer: the 'none' method succeeds on servers that require no authentication, and
         # otherwise reports the methods the server allows.
         if len(attempts) == 0:
             try:
@@ -397,14 +423,51 @@ class SshClient:
         ]
         for attempt in attempts:
             err_msg_lines.append("    {}".format(attempt))
-        if allow_agent:
+        if allow_agent is not True:
+            # Agent authentication is opt-in (D2), unlike paramiko's default; say so, since a caller moving from
+            # paramiko may expect the agent's keys to have been tried.
             err_msg_lines.append("")
-            err_msg_lines.append(
-                "NOTE: authentication through an ssh-agent is not implemented by this client ('allow_agent' has no")
-            err_msg_lines.append(
-                "effect); supply a password, a private key ('pkey' / 'key_filename') or use 'look_for_keys'.")
+            err_msg_lines.append("NOTE: the keys of an ssh-agent were not tried; pass allow_agent=True to use the "
+                                 "agent at SSH_AUTH_SOCK.")
         err_msg = os.linesep.join(err_msg_lines)
         raise SshAuthError(err_msg)
+
+    @staticmethod
+    def _authenticate_with_agent(auth_agent, username, attempts: list, agent_timeout) -> bool:
+        """
+            Tries the keys of the ssh-agent at ``SSH_AUTH_SOCK``, in the agent's order.  An agent that is missing
+            or fails is recorded in ``attempts`` and the remaining methods are still tried.
+
+            :param auth_agent: The :class:`SshAuthAgent` of the connection.
+            :param username: The user to authenticate as.
+            :param attempts: The list of failed attempts, extended here.
+            :param agent_timeout: The seconds each agent request may take, ``None`` for the default.
+
+            :returns: True once a key was accepted.
+        """
+        authenticated = False
+        options = {}
+        if agent_timeout is not None:
+            options["timeout"] = agent_timeout
+        agent_client = SshAgentClient(**options)
+        try:
+            agent_client.connect()
+            agent_keys = agent_client.get_keys()
+            if len(agent_keys) == 0:
+                attempts.append("agent: the ssh-agent holds no key of a supported type")
+            for key in agent_keys:
+                try:
+                    auth_agent.authenticate_publickey(username, key)
+                    authenticated = True
+                    break
+                except (SshAuthError, SshAgentError) as auth_err:
+                    # The server refused this key, or the agent would not sign with it; try the next one.
+                    attempts.append("publickey (agent, {}): {}".format(key.get_name(), auth_err))
+        except (SshAgentError, ProtocolError) as agent_err:
+            attempts.append("agent: {}".format(agent_err))
+        finally:
+            agent_client.close()
+        return authenticated
 
     def _load_key_file(self, filename, passphrase, password):
         """
@@ -438,7 +501,7 @@ class SshClient:
 
     def _discover_keys(self, passphrase) -> list:
         """
-            Loads the user's default private keys (``~/.ssh/id_ed25519``, ``~/.ssh/id_rsa``) that exist and can
+            Loads the user's default private keys (DISCOVERABLE_KEY_FILENAMES in ``~/.ssh``) that exist and can
             be read.  These files were not named by the caller, so one that cannot be used (encrypted without a
             matching passphrase, or of an unsupported type) is skipped and logged instead of failing the
             connection.
@@ -475,24 +538,84 @@ class SshClient:
 
     def exec_command(self, command, bufsize=-1, timeout=None, get_pty=False, environment=None):
         """
-        Execute a command.
-        Returns (stdin, stdout, stderr).
+            Runs a command on a new session channel, as ``paramiko.SSHClient.exec_command``.
+
+            :param command: The command line.
+            :param bufsize: Not used (paramiko compatibility).
+            :param timeout: The channel timeout (:meth:`SshChannel.settimeout`): reads of the returned stdout and
+                            stderr that wait longer raise socket.timeout.  ``None`` waits without limit.
+            :param get_pty: True to request a pseudo-terminal first.
+            :param environment: Environment variables to send ("env" requests, RFC 4254 section 6.4) before the
+                                command; the server keeps only those it accepts (sshd's ``AcceptEnv``).
+
+            :returns: ``(stdin, stdout, stderr)``: an :class:`SshChannelStdinFile` (``write()``, ``close()`` sends
+                      EOF), the :class:`SshChannel` itself (``read()``, ``recv()``, ``recv_exit_status()``) and an
+                      :class:`SshChannelStderrFile`.  Each has a ``channel`` attribute, as paramiko's files do.
         """
         chan = self.connection.open_channel("session")
+        if timeout is not None:
+            chan.settimeout(timeout)
         if get_pty:
             chan.request_pty()
+        if environment:
+            chan.update_environment(environment)
         chan.request_exec(command)
 
-        rtnval = (None, chan, None)
+        rtnval = (SshChannelStdinFile(chan), chan, SshChannelStderrFile(chan))
         return rtnval
 
     def invoke_shell(self, term='vt100', width=80, height=24, width_pixels=0, height_pixels=0, environment=None):
+        """
+            Starts an interactive shell on a pseudo-terminal, as ``paramiko.SSHClient.invoke_shell``.
+
+            :param environment: Environment variables to send before the shell starts.
+
+            :returns: The :class:`SshChannel`.
+        """
         chan = self.connection.open_channel("session")
-        chan.request_pty(term=term, width=width, height=height)
+        if width_pixels or height_pixels:
+            chan.request_pty(term=term, width=width, height=height, pixel_width=width_pixels,
+                             pixel_height=height_pixels)
+        else:
+            chan.request_pty(term=term, width=width, height=height)
+        if environment:
+            chan.update_environment(environment)
         chan.request_shell()
         return chan
 
     def close(self):
         if self.transport:
             self.transport.close()
+        return
+
+
+class SshJumpedClient(SshClient):
+    """
+        An :class:`SshClient` whose connection runs over a "direct-tcpip" channel of a second client connected to a
+        jump host.  Closing it also closes the jump host's client.  Both hosts' keys are verified, each with the
+        host key policy of its own client.
+
+        :param jump_client: The connected client of the jump host.
+    """
+
+    def __init__(self, jump_client: SshClient):
+        super().__init__()
+        self._jump_client = jump_client
+        return
+
+    @property
+    def jump_client(self) -> SshClient:
+        """
+            The client connected to the jump host.
+        """
+        return self._jump_client
+
+    def close(self):
+        """
+            Closes the connection to the target host and then the one to the jump host.
+        """
+        try:
+            super().close()
+        finally:
+            self._jump_client.close()
         return

@@ -317,6 +317,15 @@ class TestOpenSshExec(OpenSshClientTestCase):
         self.assert_ran(completed, 0, b"")
         return
 
+    def test_client_alive_probes_are_answered(self):
+        # W12 P1: the server's client-alive probe (interval 0.3 s, one miss allowed) while the command idles for
+        # 2 seconds; OpenSSH's ssh answers each probe, so the connection survives.
+        from ccai.protocols.ssh.server import SshServerAspects
+        server = self.start_server(aspects=SshServerAspects(client_alive_interval=0.3, client_alive_count_max=1))
+        completed = self.run_ssh(server, "sleep 2")
+        self.assert_ran(completed, 0, b"")
+        return
+
     def test_refused_command(self):
         server = self.start_server()
         completed = self.run_ssh(server, "forbidden")

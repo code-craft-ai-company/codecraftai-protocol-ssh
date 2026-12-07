@@ -4,9 +4,10 @@ import tempfile
 import unittest
 
 from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric import ec, ed25519, rsa
+from cryptography.hazmat.primitives.asymmetric import dsa, ec, ed25519, rsa
 
 from ccai.protocols.ssh.sshkeys import (
+    SshECDSAKey,
     SshEd25519Key,
     SshRSAKey,
     load_private_key,
@@ -109,10 +110,27 @@ class TestPrivateKeyFormats(unittest.TestCase):
         return
 
     def test_load_private_key_refuses_an_unsupported_key_type(self):
-        ecdsa_private = ec.generate_private_key(ec.SECP256R1())
-
+        # W12 P1 (D60): ECDSA keys on the NIST curves load now (test_load_private_key_reads_ecdsa_keys); a DSA key
+        # and an ECDSA key on another curve are still refused.
+        dsa_private = dsa.generate_private_key(key_size=2048)
         with self.assertRaisesRegex(ValueError, "Unsupported private key type"):
-            load_private_key(pem_text(ecdsa_private))
+            load_private_key(pem_text(dsa_private))
+
+        secp256k1_private = ec.generate_private_key(ec.SECP256K1())
+        with self.assertRaisesRegex(ValueError, "Unsupported ECDSA curve"):
+            load_private_key(pem_text(secp256k1_private))
+        return
+
+    def test_load_private_key_reads_ecdsa_keys(self):
+        for curve_class, key_type in ((ec.SECP256R1, "ecdsa-sha2-nistp256"), (ec.SECP384R1, "ecdsa-sha2-nistp384"),
+                                      (ec.SECP521R1, "ecdsa-sha2-nistp521")):
+            private = ec.generate_private_key(curve_class())
+            for text in (pem_text(private), openssh_text(private)):
+                key = load_private_key(text)
+                self.assertIsInstance(key, SshECDSAKey)
+                self.assertEqual(key.get_name(), key_type)
+                signature = key.sign(b"data")
+                self.assertTrue(key.verify(b"data", signature))
         return
 
     def test_key_file_in_openssh_format_is_loaded(self):

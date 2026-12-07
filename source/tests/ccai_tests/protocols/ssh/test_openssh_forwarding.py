@@ -7,12 +7,17 @@
     whose docstring names the P1 item that closes it (w12-paramiko-plan.md).
 """
 import socket
+import sys
 import threading
 import unittest
 
+from ccai.protocols.ssh.sshclient import RejectPolicy
 from ccai.protocols.ssh.sshconst import SshJumpParams
+from ccai.protocols.ssh.sshhostkeys import SshHostKeyError
+from ccai.protocols.ssh.sshproxy import SshProxyCommand
 
 from ccai_tests.protocols.ssh.opensshfixture import LOOPBACK_ADDRESS, LoopbackEchoServer, OpenSshTestCase
+from ccai_tests.protocols.ssh.server.serverfixture import RELAY_SCRIPT
 
 
 def recv_exactly(sock: socket.socket, length: int) -> bytes:
@@ -102,11 +107,10 @@ class TestOpenSshForwarding(OpenSshTestCase):
         self.assertEqual(results, {0: True, 1: True, 2: True})
         return
 
-    @unittest.expectedFailure
     def test_remote_port_forwarding(self):
         """
-            P1 other: no remote forwarding.  The client cannot send a "tcpip-forward" global request (paramiko's
-            Transport.request_port_forward) or accept the server's "forwarded-tcpip" channels (Transport.accept).
+            W12 P1: remote forwarding.  The client sends a "tcpip-forward" global request (paramiko's
+            Transport.request_port_forward) and accepts the server's "forwarded-tcpip" channels (Transport.accept).
         """
         transport = self.client.get_transport()
         remote_port = transport.request_port_forward(LOOPBACK_ADDRESS, 0)
@@ -144,11 +148,10 @@ class TestOpenSshJumpHost(OpenSshTestCase):
         self.assertTrue(banner.startswith(b"SSH-2.0-OpenSSH"), banner)
         return
 
-    @unittest.expectedFailure
     def test_ssh_connection_through_a_direct_tcpip_channel(self):
         """
-            P1 jump: SshClient.connect(sock=<direct-tcpip channel>) does not work; the transport needs a real
-            socket (sendall(), recv(n), settimeout(), shutdown()), which SshChannel does not provide.
+            W12 P1 jump: SshClient.connect(sock=<direct-tcpip channel>) runs the second connection over the channel;
+            the server's host key is verified as for a direct connection.
         """
         channel = self.open_jump_channel()
         target_client = self.new_client()
@@ -159,16 +162,50 @@ class TestOpenSshJumpHost(OpenSshTestCase):
         self.assertEqual((status, stdout), (0, "through-the-jump\n"))
         return
 
-    @unittest.expectedFailure
     def test_agent_with_a_jump_host(self):
         """
-            P1 jump: SshAgent / SshSession refuse a 'jump' setting with ConfigurationError.
+            W12 P1 jump: SshAgent connects through an SshJumpParams jump host (both host keys verified against the
+            known_hosts file).
         """
         jump = SshJumpParams(host=LOOPBACK_ADDRESS, credential=self.new_credential(), port=self.server.port)
         agent = self.new_agent(jump=jump)
 
         status, stdout, _ = agent.run_cmd("echo through-the-jump")
         self.assertEqual((status, stdout), (0, "through-the-jump\n"))
+        return
+
+
+class TestOpenSshProxyCommand(OpenSshTestCase):
+    """
+        W12 P1 jump: an explicit ProxyCommand (a Python relay to the sshd on 127.0.0.1) carries the connection; the
+        sshd's host key is verified as for a direct connection.
+    """
+
+    def new_proxy(self) -> SshProxyCommand:
+        script = self.server.path("relay.py")
+        with open(script, "w", encoding="ascii") as script_file:
+            script_file.write(RELAY_SCRIPT)
+        proxy = SshProxyCommand([sys.executable, "-B", script, LOOPBACK_ADDRESS, str(self.server.port)],
+                                peer_name=(LOOPBACK_ADDRESS, self.server.port))
+        self.track(proxy.close)
+        return proxy
+
+    def test_ssh_connection_through_a_proxy_command(self):
+        proxy = self.new_proxy()
+        client = self.new_client()
+
+        self.connect(client, sock=proxy)
+
+        status, stdout, _ = self.execute(client, "echo through-the-proxy")
+        self.assertEqual((status, stdout), (0, "through-the-proxy\n"))
+        return
+
+    def test_an_unknown_host_key_is_refused_through_the_proxy(self):
+        proxy = self.new_proxy()
+        client = self.new_client(policy=RejectPolicy())
+
+        with self.assertRaises(SshHostKeyError):
+            self.connect(client, sock=proxy)
         return
 
 

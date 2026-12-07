@@ -5,6 +5,7 @@ import logging
 import struct
 import os
 import hashlib
+from typing import Optional
 from cryptography.hazmat.primitives import constant_time, hashes, hmac, serialization
 from cryptography.hazmat.primitives.asymmetric import dh, ec, rsa, ed25519, x25519
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
@@ -132,9 +133,8 @@ HOST_KEY_ALGORITHM_KEY_TYPES = {
     "ssh-rsa": "ssh-rsa",
 }
 
-# The ECDSA host key algorithms.  The server offers them for its ECDSA host keys.  The client asks for them only
-# when the host is already recorded with an ECDSA key (from known_hosts): offering them for every host would
-# change the client's default offer, which the existing tests pin; that change is a pending decision.
+# The ECDSA host key algorithms.  The server offers them for its ECDSA host keys; the client offers them to every
+# host, after ssh-ed25519 and before the RSA signatures, as OpenSSH does (W12 P1, D60).
 ECDSA_HOST_KEY_ALGORITHMS = tuple(ECDSA_KEY_TYPES.keys())
 
 # The ciphers, most preferred first, and their key length in bytes.  All are AES in counter mode (RFC 4344),
@@ -207,6 +207,14 @@ CLOSE_JOIN_TIMEOUT = 5.0
 DISCONNECT_LINGER = 1.0
 MAX_DISCONNECT_DISCARD = 64 * 1024
 
+# The global request the client sends as a keepalive (OpenSSH's ServerAliveInterval sends the same name).  It is
+# sent without asking for a reply, like paramiko's set_keepalive: its purpose is traffic on an idle connection.
+GLOBAL_REQUEST_KEEPALIVE = "keepalive@openssh.com"
+
+# The shortest keepalive interval accepted by set_keepalive(), in seconds.
+MIN_KEEPALIVE_INTERVAL = 0.05
+
+
 class SshNegotiationError(ProtocolError):
     """
         The two sides of a key exchange have no algorithm in common in some category (RFC 4253 section 7.1).
@@ -217,6 +225,30 @@ class SshMacError(ProtocolError):
     """
         A received packet failed its MAC check (RFC 4253 section 6.4): it was corrupted or forged on the way.  The
         message keeps the words "MAC Verification Failed" of the plain Exception this used to be.
+    """
+
+
+class SshSignatureAlgorithmError(SshNegotiationError):
+    """
+        The server signed the exchange hash with another algorithm than the negotiated host key algorithm, or with a
+        key of another type (RFC 4253 section 7.1).  The messages are those of the plain Exception this used to be
+        ("Signature algorithm mismatch: ...", "Host key type mismatch: ...").
+    """
+
+
+class SshHostKeySignatureError(ProtocolError):
+    """
+        The server's signature over the exchange hash does not verify with the host key it presented (RFC 4253
+        section 8), or its host key is of a type the client cannot read.  The message keeps the words "Host Key
+        Verification Failed!" of the plain Exception this used to be.
+    """
+
+
+class SshUntrustedHostKeyError(ProtocolError):
+    """
+        The server's host key verifies, but the client's host key policy does not trust it for this host (or the
+        transport has no policy at all).  The client's own policy (SshClient) raises SshHostKeyError with the details
+        before this is reached; this is the transport's last line for a verifier that answers False.
     """
 
 
@@ -376,6 +408,23 @@ class SshTransport(threading.Thread):
         self.hostname = None
         self.host_key_verifier = None
 
+        # The connection layer (SshConnection) once the client has authenticated; the paramiko-shaped methods of
+        # this class that open channels or send global requests (open_session, open_channel, request_port_forward,
+        # accept, global_request) delegate to it.
+        self.connection = None
+        # True once the user has authenticated (set by SshClient): keepalives are only sent from then on, because
+        # connection protocol messages are not allowed before (RFC 4252 section 5).
+        self.authenticated = False
+        # When the last packet was written and read (time.monotonic()), for the keepalive and the server's
+        # client-alive probe.
+        self.last_send_time = time.monotonic()
+        self.last_receive_time = time.monotonic()
+        # The client keepalive (set_keepalive): the interval in seconds (0 for off), the thread that sends it and
+        # the condition that wakes the thread when the interval changes or the transport closes.
+        self.keepalive_interval = 0
+        self._keepalive_thread = None
+        self._keepalive_condition = threading.Condition(threading.Lock())
+
     def connect(self):
         """
         Perform initial SSH handshake.
@@ -451,8 +500,8 @@ class SshTransport(threading.Thread):
                 if not self.kex_complete.is_set():
                     self.kex_error = e
                     self.kex_complete.set()
+                reason, description = self._disconnect_reason_for(e)
                 if self.server_mode is True:
-                    reason, description = self._disconnect_reason_for(e)
                     self.close(reason=reason, description=description)
                     if isinstance(e, (SemanticError, ConfigurationError)):
                         # An application handler (they run on this thread) misused the API or is misconfigured:
@@ -460,6 +509,10 @@ class SshTransport(threading.Thread):
                         # excepthook.
                         logger.info("Transport thread stopped")
                         raise
+                elif isinstance(e, ProtocolError):
+                    # The client role tells a misbehaving server why it disconnects, as OpenSSH does (for example
+                    # PROTOCOL_ERROR for data beyond a channel window); the description never carries server data.
+                    self.close(reason=reason, description=description)
                 else:
                     self.close()
                 break
@@ -468,14 +521,20 @@ class SshTransport(threading.Thread):
     @staticmethod
     def _disconnect_reason_for(error: Exception) -> tuple:
         """
-            Chooses the SSH_MSG_DISCONNECT reason the server role sends when its reader loop fails (RFC 4253
-            section 11.1).  The description never carries data from the peer.
+            Chooses the SSH_MSG_DISCONNECT reason sent when the reader loop fails (RFC 4253 section 11.1): by the
+            server role for any error, by the client role for a ProtocolError.  The description never carries
+            data from the peer.
 
             :param error: The exception that ended the loop.
 
             :returns: A tuple of the reason code and the description.
         """
-        if isinstance(error, SshNegotiationError):
+        if isinstance(error, (SshHostKeySignatureError, SshUntrustedHostKeyError)):
+            # Client role: the server's host key could not be verified or is not trusted.
+            rtnval = (sshconstants.SSH_DISCONNECT_HOST_KEY_NOT_VERIFIABLE, "Host key not verifiable")
+        elif isinstance(error, SshSignatureAlgorithmError):
+            rtnval = (sshconstants.SSH_DISCONNECT_KEY_EXCHANGE_FAILED, "Host key signature mismatch")
+        elif isinstance(error, SshNegotiationError):
             rtnval = (sshconstants.SSH_DISCONNECT_KEY_EXCHANGE_FAILED, "No matching algorithm")
         elif isinstance(error, SshMacError):
             rtnval = (sshconstants.SSH_DISCONNECT_MAC_ERROR, "Corrupted MAC on input")
@@ -536,6 +595,184 @@ class SshTransport(threading.Thread):
         active = self.active
         return active
 
+    # ----------------------------------------------------------------------------------------------------------
+    # The paramiko.Transport shaped API (W12 P1).  The connection layer does the work; these methods exist so code
+    # written for paramiko (``client.get_transport().open_session()``) runs unchanged.
+
+    def _require_connection(self, method_name: str):
+        """
+            :returns: The connection layer of an authenticated client.
+            :raises: SemanticError before the client has authenticated (there is no connection layer yet).
+        """
+        connection = self.connection
+        if connection is None:
+            raise SemanticError("SshTransport.{}() needs an authenticated client connection (SshClient.connect() "
+                                "attaches it).".format(method_name))
+        return connection
+
+    def open_session(self, window_size: Optional[int] = None, max_packet_size: Optional[int] = None,
+                     timeout: Optional[float] = None):
+        """
+            Opens a "session" channel, as ``paramiko.Transport.open_session``.
+
+            :param window_size: Not used; the channel's window is the client's default (paramiko compatibility).
+            :param max_packet_size: Not used (paramiko compatibility).
+            :param timeout: The seconds to wait for the server to confirm the channel, ``None`` for the
+                            connection's ``channel_timeout``.
+
+            :returns: The open :class:`SshChannel`.
+            :raises: ConnectionError, TimeoutError, SemanticError
+        """
+        connection = self._require_connection("open_session")
+        rtnval = connection.open_channel("session", timeout=timeout)
+        return rtnval
+
+    def open_channel(self, kind: str, dest_addr: Optional[tuple] = None, src_addr: Optional[tuple] = None,
+                     window_size: Optional[int] = None, max_packet_size: Optional[int] = None,
+                     timeout: Optional[float] = None):
+        """
+            Opens a channel of any kind, as ``paramiko.Transport.open_channel``; for "direct-tcpip" pass
+            ``dest_addr`` and ``src_addr``.
+
+            :returns: The open :class:`SshChannel`.
+            :raises: ConnectionError, TimeoutError, SemanticError
+        """
+        connection = self._require_connection("open_channel")
+        rtnval = connection.open_channel(kind, dest_addr, src_addr, timeout=timeout)
+        return rtnval
+
+    def request_port_forward(self, address: str, port: int, handler=None) -> int:
+        """
+            Asks the server for a remote port forward, as ``paramiko.Transport.request_port_forward``; see
+            :meth:`SshConnection.request_port_forward`.
+
+            :returns: The port the server listens on.
+        """
+        connection = self._require_connection("request_port_forward")
+        rtnval = connection.request_port_forward(address, port, handler)
+        return rtnval
+
+    def cancel_port_forward(self, address: str, port: int):
+        """
+            Stops a remote port forward, as ``paramiko.Transport.cancel_port_forward``.
+        """
+        connection = self._require_connection("cancel_port_forward")
+        connection.cancel_port_forward(address, port)
+        return
+
+    def accept(self, timeout: Optional[float] = None):
+        """
+            Takes the next channel of a remote forward, as ``paramiko.Transport.accept``.
+
+            :returns: The channel, or ``None`` if none arrived within ``timeout`` seconds.
+        """
+        connection = self._require_connection("accept")
+        rtnval = connection.accept(timeout)
+        return rtnval
+
+    def global_request(self, kind: str, data: Optional[bytes] = None, wait: bool = True):
+        """
+            Sends a global request, as ``paramiko.Transport.global_request`` (``data`` is SSH-encoded bytes).
+
+            :returns: The success reply's data as an :class:`SshPacket`, or ``None``.
+        """
+        connection = self._require_connection("global_request")
+        rtnval = connection.global_request(kind, data, wait)
+        return rtnval
+
+    def getpeername(self) -> tuple:
+        """
+            :returns: The address of the peer, as ``paramiko.Transport.getpeername``.
+        """
+        rtnval = self.sock.getpeername()
+        return rtnval
+
+    def attach_connection(self, connection):
+        """
+            Called by :class:`SshClient` once the user has authenticated: attaches the connection layer the
+            paramiko-shaped methods use and starts the keepalive if :meth:`set_keepalive` asked for one earlier.
+
+            :param connection: The :class:`SshConnection`.
+        """
+        self.connection = connection
+        self.authenticated = True
+        interval = self.keepalive_interval
+        if interval > 0:
+            self.set_keepalive(interval)
+        return
+
+    def set_keepalive(self, interval: float):
+        """
+            Sends a keepalive@openssh.com global request (without asking for a reply, like paramiko) whenever
+            nothing was sent for ``interval`` seconds, as ``paramiko.Transport.set_keepalive``.  It keeps NAT and
+            firewall state of an idle connection alive and makes a dead connection fail at the next write.
+            Keepalives start once the client has authenticated; a named daemon thread sends them and stops when the
+            transport closes.
+
+            :param interval: The idle seconds between keepalives; 0 turns them off.
+
+            :raises: SemanticError for a negative interval or one below MIN_KEEPALIVE_INTERVAL.
+        """
+        if isinstance(interval, bool) or not isinstance(interval, (int, float)) or interval < 0 or \
+                (0 < interval < MIN_KEEPALIVE_INTERVAL):
+            raise SemanticError("The keepalive interval must be 0 (off) or at least {} seconds, not {!r}.".format(
+                MIN_KEEPALIVE_INTERVAL, interval))
+
+        start_thread = False
+        with self._keepalive_condition:
+            self.keepalive_interval = interval
+            if interval > 0 and self._keepalive_thread is None and self.active is True:
+                self._keepalive_thread = threading.Thread(target=self._keepalive_loop, daemon=True,
+                                                          name="ccai-ssh-keepalive-{}".format(self.hostname))
+                start_thread = True
+            self._keepalive_condition.notify_all()
+
+        if start_thread is True:
+            self._keepalive_thread.start()
+        return
+
+    def _keepalive_loop(self):
+        """
+            The keepalive thread: waits until the connection has been idle (nothing sent) for the interval, then
+            sends keepalive@openssh.com.  Ends when the transport closes or the interval is set to 0.
+        """
+        while True:
+            with self._keepalive_condition:
+                interval = self.keepalive_interval
+                if interval <= 0 or self.active is not True:
+                    self._keepalive_thread = None
+                    break
+                idle = time.monotonic() - self.last_send_time
+                if idle < interval or self.authenticated is not True:
+                    wait_time = interval - idle if idle < interval else interval
+                    self._keepalive_condition.wait(timeout=max(wait_time, MIN_KEEPALIVE_INTERVAL))
+                    continue
+
+            try:
+                pkt = SshPacket(sshconstants.SSH_MSG_GLOBAL_REQUEST)
+                pkt.add_string(GLOBAL_REQUEST_KEEPALIVE)
+                pkt.add_boolean(False)
+                self.send_packet(pkt)
+            except Exception as keepalive_err:
+                # A write that fails means the connection is gone; the reader loop reports it.
+                logger.debug("SSH keepalive could not be sent: %s", keepalive_err)
+                with self._keepalive_condition:
+                    self._keepalive_thread = None
+                break
+        return
+
+    def _stop_keepalive(self):
+        """
+            Stops the keepalive thread (called by :meth:`close`) and waits briefly for it.
+        """
+        with self._keepalive_condition:
+            thread = self._keepalive_thread
+            self._keepalive_condition.notify_all()
+
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=CLOSE_JOIN_TIMEOUT)
+        return
+
     def register_close_handler(self, handler):
         """
             Registers a callable that is run once, with no arguments, when the transport closes for any reason:
@@ -590,6 +827,7 @@ class SshTransport(threading.Thread):
         was_active = self.active
         self.active = False
         self.stop_event.set()
+        self._stop_keepalive()
 
         if was_active is True:
             self._send_disconnect(reason, description)
@@ -824,6 +1062,7 @@ class SshTransport(threading.Thread):
             final_data = self.encryptor.update(out)
 
         self.sock.sendall(final_data + mac)
+        self.last_send_time = time.monotonic()
 
         # The packet sequence number increments for every packet sent,
         # encrypted or not, and is never reset.
@@ -928,11 +1167,6 @@ class SshTransport(threading.Thread):
             # The server offers the signature algorithms of the host keys it holds.
             held_key_types = [key.get_name() for key in self.server_host_keys]
             offered = [name for name in offered if HOST_KEY_ALGORITHM_KEY_TYPES[name] in held_key_types]
-        elif category == "keys":
-            # The client asks for an ECDSA host key only when the host is already recorded with one (see
-            # ECDSA_HOST_KEY_ALGORITHMS).
-            offered = [name for name in offered if name not in ECDSA_HOST_KEY_ALGORITHMS or
-                       HOST_KEY_ALGORITHM_KEY_TYPES[name] in self.preferred_host_key_types]
 
         if category == "keys" and self.server_mode is not True and len(self.preferred_host_key_types) > 0:
             # Ask first for a key of a type that is already recorded for this host, so a host that is known
@@ -1141,15 +1375,14 @@ class SshTransport(threading.Thread):
             :param packet_body: The packet after its length field.
 
             :returns: The payload.
-            :raises: ProtocolError if the padding length does not fit the packet, or (server role) is shorter than
-                     the four bytes RFC 4253 section 6 requires.  The client role accepts short padding, as it always
-                     has; refusing it there too is a pending decision (D25).
+            :raises: ProtocolError if the padding length does not fit the packet or is shorter than the four bytes
+                     RFC 4253 section 6 requires.  Both roles refuse short padding, as OpenSSH does (W12 P1, D63).
         """
         pad_len = packet_body[0]
         problem = None
         if pad_len > len(packet_body) - 1:
             problem = "is longer than the packet"
-        elif self.server_mode is True and pad_len < MIN_PADDING_LENGTH:
+        elif pad_len < MIN_PADDING_LENGTH:
             problem = "is shorter than the minimum of {} bytes".format(MIN_PADDING_LENGTH)
 
         if problem is not None:
@@ -1216,13 +1449,11 @@ class SshTransport(threading.Thread):
     def _process_packet(self, packet: SshPacket):
         # Extract message ID
         if not packet.payload:
-            if self.server_mode is True:
-                # A packet without a message number is malformed (RFC 4253 section 6: the payload starts with it),
-                # and skipping it silently would also let it slip past the strict key exchange rule that the
-                # peer's SSH_MSG_KEXINIT is its first packet.  OpenSSH disconnects too.  The client role still
-                # skips it (refusing it there is a pending decision, D25).
-                raise ProtocolError("The SSH peer sent a packet with an empty payload.")
-            return
+            # A packet without a message number is malformed (RFC 4253 section 6: the payload starts with it), and
+            # skipping it silently would also let it slip past the strict key exchange rule that the peer's
+            # SSH_MSG_KEXINIT is its first packet.  OpenSSH disconnects too; both roles do (W12 P1, D63).
+            raise ProtocolError("The SSH peer sent a packet with an empty payload.")
+        self.last_receive_time = time.monotonic()
 
         msg_id = packet.payload[0]
         logger.debug(f"Received packet {msg_id}")
@@ -1479,19 +1710,15 @@ class SshTransport(threading.Thread):
 
         self._ignore_next_kex_packet = False
         if first_kex_packet_follows is True:
-            # RFC 4253 section 7.1: the peer already sent the first packet of the method it guessed.  It is
-            # only valid if both of its guesses were right.
-            guessed_right = len(peer[0]) > 0 and peer[0][0] == kex_algorithm and \
-                len(peer[1]) > 0 and peer[1][0] == host_key_algorithm
-            if self.server_mode is True:
-                # The server role follows RFC 4253 section 7 as OpenSSH reads it: the guess is right only when
-                # both sides prefer the same kex and host key algorithms (the first entries of both lists match).
-                # A client that guessed its own first choice resends after a wrong guess, so a server that judged
-                # the guess by the negotiated algorithm alone would misread the next packet.
-                our_kex = self._offered_algorithms("kex")
-                our_keys = self._offered_algorithms("keys")
-                guessed_right = len(peer[0]) > 0 and len(our_kex) > 0 and peer[0][0] == our_kex[0] and \
-                    len(peer[1]) > 0 and len(our_keys) > 0 and peer[1][0] == our_keys[0]
+            # RFC 4253 section 7.1: the peer already sent the first packet of the method it guessed.  Both roles
+            # follow RFC 4253 section 7 as OpenSSH reads it (W12 P1, D60): the guess is right only when both sides
+            # prefer the same kex and host key algorithms (the first entries of both lists match).  A peer that
+            # guessed its own first choice resends after a wrong guess, so a side that judged the guess by the
+            # negotiated algorithm alone would misread the next packet.
+            our_kex = self._offered_algorithms("kex")
+            our_keys = self._offered_algorithms("keys")
+            guessed_right = len(peer[0]) > 0 and len(our_kex) > 0 and peer[0][0] == our_kex[0] and \
+                len(peer[1]) > 0 and len(our_keys) > 0 and peer[1][0] == our_keys[0]
             if guessed_right is False:
                 self._ignore_next_kex_packet = True
 
@@ -1669,7 +1896,7 @@ class SshTransport(threading.Thread):
         # 2. Parse Host Key
         self.host_key = self._parse_host_key(host_key_bytes)
         if not self.host_key:
-             raise Exception("Unsupported host key type")
+            raise SshHostKeySignatureError("Unsupported host key type")
              
         # 3. Compute Shared Secret K
         self.shared_secret_K = self._compute_shared_secret(server_f)
@@ -1707,7 +1934,7 @@ class SshTransport(threading.Thread):
 
         self.host_key = self._parse_host_key(host_key_bytes)
         if not self.host_key:
-            raise Exception("Unsupported host key type")
+            raise SshHostKeySignatureError("Unsupported host key type")
 
         self.shared_secret_K = self._compute_ecdh_shared_secret(server_public_bytes)
         self.exchange_hash_H = self._compute_ecdh_exchange_hash(host_key_bytes, self.ecdh_public_bytes,
@@ -1906,14 +2133,15 @@ class SshTransport(threading.Thread):
             expected_algo = self.host_key.get_name()
             
         if sig_algo != expected_algo:
-            raise Exception(f"Signature algorithm mismatch: {sig_algo} vs {expected_algo}")
+            raise SshSignatureAlgorithmError(f"Signature algorithm mismatch: {sig_algo} vs {expected_algo}")
 
         expected_key_type = HOST_KEY_ALGORITHM_KEY_TYPES.get(expected_algo)
         if expected_key_type != self.host_key.get_name():
-            raise Exception(f"Host key type mismatch: {self.host_key.get_name()} vs {expected_key_type}")
+            raise SshSignatureAlgorithmError(
+                f"Host key type mismatch: {self.host_key.get_name()} vs {expected_key_type}")
 
         if not self.host_key.verify(self.exchange_hash_H, raw_sig, algorithm=sig_algo):
-            raise Exception("Host Key Verification Failed!")
+            raise SshHostKeySignatureError("Host Key Verification Failed!")
 
         logger.info("Host key signature verified")
 
@@ -1936,13 +2164,13 @@ class SshTransport(threading.Thread):
         if verifier is None:
             err_msg = ("No host-key trust verifier configured; refusing to trust the "
                        "server host key. Configure a host-key policy on the client.")
-            raise Exception(err_msg)
+            raise SshUntrustedHostKeyError(err_msg)
 
         key_type = self.host_key.get_name()
         trusted = verifier(self.hostname, key_type, host_key_bytes)
         if trusted is not True:
             err_msg = "Server host key for '{}' ({}) is not trusted.".format(self.hostname, key_type)
-            raise Exception(err_msg)
+            raise SshUntrustedHostKeyError(err_msg)
 
         logger.info("Server host key is trusted for %s", self.hostname)
         return
@@ -1976,10 +2204,11 @@ class SshTransport(threading.Thread):
         # K = f^x mod p
         # cryptography DH object doing exchange
         
-        # Check f range [1, p-1]
+        # RFC 4253 section 8: f must be in [1, p-1]; 1 and p-1 are refused as well, as OpenSSH does (they force
+        # the shared secret to 1 or +-1, which an attacker in the middle could predict) (W12 P1, D63).
         p = self.dh_parameters.parameter_numbers().p
-        if not (1 <= server_f < p):
-             raise Exception("DH public value f out of range")
+        if not (1 < server_f < p - 1):
+            raise ProtocolError("DH public value f out of range")
              
         # Compute shared key
         # cryptography requires the peer public key as object

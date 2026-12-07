@@ -24,17 +24,18 @@ import time
 from datetime import datetime, timedelta
 from io import StringIO
 
-from ccai.protocols.ssh.sshclient import SshClient, AutoAddPolicy, RejectPolicy
-from ccai.protocols.ssh.sshkeys import SshRSAKey, SshEd25519Key
+from ccai.protocols.ssh.sshclient import SshClient, SshJumpedClient, AutoAddPolicy, RejectPolicy
+from ccai.protocols.ssh.sshkeys import SshECDSAKey, SshRSAKey, SshEd25519Key
 from ccai.protocols.ssh.sshconnection import SshChannel
+from ccai.protocols.ssh.sshproxy import SshProxyCommand
 
 from ccai.waiting.waitmodel import TimeoutContext
 
 from ccai.errors.exceptions import ConfigurationError, AbstractMethodError, SemanticError
 
-from ccai.interop.aspects import ActionPattern, AspectsCmd, LoggingPattern, DEFAULT_CMD_ASPECTS
+from ccai.aspects.aspectscmd import ActionPattern, AspectsCmd, LoggingPattern, DEFAULT_CMD_ASPECTS
 from ccai.credentials.sshcredential import SshCredential
-from ccai.interop.interfaces.isystemcontext import ISystemContext
+from ccai.interfaces.isystemcontext import ISystemContext
 from ccai.xmodules.xformatting import indent_lines
 from ccai.xmodules.xlogging.monitoredscope import MonitoredScope
 
@@ -56,6 +57,7 @@ from ccai.protocols.ssh.sshhelpers import (
     redecode_output,
     sftp_list_directory,
     sftp_list_tree,
+    create_redacted_input,
     ssh_execute_command
 )
 
@@ -79,8 +81,11 @@ class SshBase(ISystemContext):
             :param primary_credential: Primary credential for authentication.
             :param users: Optional dictionary of additional users.
             :param port: SSH port number.
-            :param jump: Jump hosts are not supported by this SSH client; anything other than ``None``
-                         raises a :class:`ConfigurationError`.
+            :param jump: Optional jump host: an :class:`SshJumpParams` (the connection to the target runs over
+                         a "direct-tcpip" channel of an SSH connection to the jump host, whose host key is
+                         verified with the same policy as the target's) or a 'ProxyCommand' command line (the
+                         connection runs over the command's standard input and output; see
+                         :class:`SshProxyCommand`).  ``None`` connects directly.
             :param pty_params: Optional PTY parameters for interactive sessions.
             :param called_id: Identifier used in logs.
             :param look_for_keys: If ``True`` search for SSH keys automatically.
@@ -99,19 +104,17 @@ class SshBase(ISystemContext):
                                             server that cannot be upgraded.
             :param aspects: Default command aspects for operations.
         """
-        if jump is not None:
-            # Connecting straight to the target while a jump host is configured would silently take a
-            # different network path than the one asked for (and usually fail to reach the target).
-            errmsg_lines = [
-                "A jump host was configured for host '{}', but jump hosts are not supported by the".format(host),
-                "'ccai.protocols.ssh' client.",
-                "JUMP: {!r}".format(jump),
-                "",
-                "Use the paramiko based 'ccai.interop.protocols.ssh.sshagent.SshAgent', which supports jump",
-                "hosts, or connect without a jump host."
-            ]
-            errmsg = os.linesep.join(errmsg_lines)
+        if jump is not None and not isinstance(jump, (str, SshJumpParams)):
+            errmsg = "The 'jump' for host '{}' must be an SshJumpParams or a ProxyCommand string, not '{}'.".format(
+                host, type(jump).__name__)
             raise ConfigurationError(errmsg) from None
+        if isinstance(jump, str) and len(jump.strip()) == 0:
+            raise ConfigurationError("The ProxyCommand 'jump' for host '{}' is empty.".format(host)) from None
+        if isinstance(jump, SshJumpParams):
+            jump_cred = jump.credential
+            if jump_cred is None or getattr(jump_cred, "username", None) is None:
+                raise ConfigurationError("The jump host '{}' needs a credential with a username.".format(
+                    jump.host)) from None
 
         self._host = host
 
@@ -193,9 +196,9 @@ class SshBase(ISystemContext):
         return self._ipaddr
 
     @property
-    def jump(self):
+    def jump(self) -> Union[str, SshJumpParams, None]:
         """
-            A 'ProxyCommand' jump command that can be used for Advanced Server Access.
+            The jump host: an :class:`SshJumpParams`, a 'ProxyCommand' command line or ``None``.
         """
         return self._jump
     
@@ -300,7 +303,8 @@ class SshBase(ISystemContext):
         """
         raise AbstractMethodError("SshBase.reboot must be overloaded by derived class '%s'." % type(self).__name__) from None
 
-    def run_cmd(self, command: str, exp_status: Union[int, Sequence]=0, user: str = None, pty_params: dict = None, aspects: Optional[AspectsCmd] = None) -> Tuple[int, str, str]:
+    def run_cmd(self, command: str, exp_status: Union[int, Sequence]=0, user: str = None, pty_params: dict = None, aspects: Optional[AspectsCmd] = None,
+                *, stdin: Optional[str] = None) -> Tuple[int, str, str]:
         """
             Runs a command on the designated host using the specified parameters.
 
@@ -309,8 +313,15 @@ class SshBase(ISystemContext):
             :param user: The registered name of the user role to use to lookup the credentials for running the command.
             :param pty_params: The pty parameters to use to request a PTY when running the command.
             :param aspects: The run aspects to use when running the command.
+            :param stdin: Optional text written to the standard input of the command (UTF-8, exactly as given, so
+                          add the trailing newline a program such as ``sudo -S`` expects); the write side of the
+                          channel is then shut down so the command sees end-of-file.  Use it to pass a secret off
+                          the command line.  It is never logged or shown in an error.  It needs an exec channel
+                          without a PTY.
 
             :returns: The status, stderr and stdout from the command that was run.
+
+            :raises SemanticError: When ``stdin`` is given for a command that runs with a PTY or in an interactive session.
         """
         raise AbstractMethodError("SshBase.run_cmd must be overloaded by derived class '%s'." % type(self).__name__) from None
 
@@ -387,17 +398,44 @@ class SshBase(ISystemContext):
                 elif cl_keyraw is not None:
                     pkey = self._load_key(cl_keyraw, cl_keypasswd)
 
-                ssh_client = SshClient()
-                self._apply_host_key_policy(ssh_client)
+                # The host key is looked up under the address connected to and under the configured host name,
+                # which is the name a known_hosts file normally records.
+                connect_options = {
+                    "port": self._port, "username": cl_username, "password": cl_password, "pkey": pkey,
+                    "allow_agent": cl_allow_agent, "look_for_keys": self._look_for_keys,
+                    "host_key_aliases": [self._host], "allow_legacy_algorithms": self._allow_legacy_algorithms,
+                }
 
-                # A jump host is refused by the constructor, so the connection always goes straight to the
-                # target.  The host key is looked up under the address connected to and under the configured
-                # host name, which is the name a known_hosts file normally records.
-                ssh_client.connect(self._ipaddr, port=self._port, username=cl_username, password=cl_password,
-                                pkey=pkey, allow_agent=cl_allow_agent, look_for_keys=self._look_for_keys,
-                                host_key_aliases=[self._host],
-                                allow_legacy_algorithms=self._allow_legacy_algorithms)
-                
+                if isinstance(self._jump, SshJumpParams):
+                    # Connect to the jump host first (its host key verified with the same policy) and run the
+                    # connection to the target over a 'direct-tcpip' channel; the returned client owns the jump
+                    # client and closes it.
+                    jump_client = self._create_jump_client(self._jump)
+                    try:
+                        jump_channel = jump_client.get_transport().open_channel(
+                            "direct-tcpip", (self._host, self._port), ("127.0.0.1", 0),
+                            timeout=self._aspects.connection_timeout)
+                    except BaseException:
+                        jump_client.close()
+                        raise
+                    ssh_client = SshJumpedClient(jump_client)
+                    self._apply_host_key_policy(ssh_client)
+                    ssh_client.connect(self._ipaddr, sock=jump_channel, **connect_options)
+                elif self._jump is not None:
+                    # An explicit ProxyCommand: the connection runs over the command's stdin / stdout.
+                    ssh_client = SshClient()
+                    self._apply_host_key_policy(ssh_client)
+                    proxy = SshProxyCommand(self._jump, peer_name=(self._host, self._port))
+                    try:
+                        ssh_client.connect(self._ipaddr, sock=proxy, **connect_options)
+                    except BaseException:
+                        proxy.close()
+                        raise
+                else:
+                    ssh_client = SshClient()
+                    self._apply_host_key_policy(ssh_client)
+                    ssh_client.connect(self._ipaddr, **connect_options)
+
                 break
 
             except BaseException as cerr:
@@ -429,6 +467,48 @@ class SshBase(ISystemContext):
             raise ConnectionError(errmsg)
 
         return ssh_client
+
+    def _create_jump_client(self, jump: SshJumpParams) -> SshClient:
+        """
+            Creates an :class:`SshClient` connected to the jump host described by ``jump``, with the same host key
+            policy (known_hosts files, reject or explicit auto-add) as the connection to the target.
+
+            :param jump: The jump host and its credential.
+
+            :returns: The connected client.
+            :raises: Whatever :meth:`SshClient.connect` raises; ConfigurationError for an unusable credential.
+        """
+        jump_cred = jump.credential
+
+        jump_password = getattr(jump_cred, "password", None)
+        jump_keyfile = getattr(jump_cred, "keyfile", None)
+        jump_keyraw = getattr(jump_cred, "keyraw", None)
+        jump_keypasswd = getattr(jump_cred, "keypasswd", None)
+        jump_allow_agent = getattr(jump_cred, "allow_agent", None)
+
+        if jump_password is None and jump_keyfile is None and jump_keyraw is None and jump_allow_agent is not True:
+            raise ConfigurationError("The jump host '{}' credential needs a 'password', a 'keyfile', 'keyraw' or "
+                                     "allow_agent=True.".format(jump.host)) from None
+
+        pkey = None
+        if jump_keyfile is not None:
+            pkey = self._load_key_file(jump_keyfile, jump_keypasswd)
+        elif jump_keyraw is not None:
+            pkey = self._load_key(jump_keyraw, jump_keypasswd)
+
+        jump_client = SshClient()
+        self._apply_host_key_policy(jump_client)
+        try:
+            jump_client.connect(socket.gethostbyname(jump.host), port=jump.port, username=jump_cred.username,
+                                password=jump_password, pkey=pkey, allow_agent=jump_allow_agent,
+                                look_for_keys=self._look_for_keys, host_key_aliases=[jump.host],
+                                timeout=self._aspects.connection_timeout,
+                                allow_legacy_algorithms=self._allow_legacy_algorithms)
+        except BaseException:
+            jump_client.close()
+            raise
+
+        return jump_client
 
     def _apply_host_key_policy(self, ssh_client: SshClient):
         """
@@ -589,7 +669,8 @@ class SshBase(ISystemContext):
 
         return
 
-    def _run_cmd(self, ssh_runner: Union[SshClient, SshChannel], command: str, exp_status: Union[int, Sequence]=0, user: str = None, pty_params: dict = None, aspects: Optional[AspectsCmd] = None) -> Tuple[int, str, str]:
+    def _run_cmd(self, ssh_runner: Union[SshClient, SshChannel], command: str, exp_status: Union[int, Sequence]=0, user: str = None, pty_params: dict = None, aspects: Optional[AspectsCmd] = None,
+                 *, stdin: Optional[str] = None) -> Tuple[int, str, str]:
         """
             Private method that handles the running commands in a generic way so the logic and run pattern code can be shared between agent and session objects.
 
@@ -599,8 +680,12 @@ class SshBase(ISystemContext):
             :param user: The role name of the user account to utilize when looking up the credentials used to connect to the remote host.
             :param pty_params: A dictionary of parameters that are passed to paramiko to get a pty when running commands.
             :param aspects: The run aspects to use when running the command.
+            :param stdin: Optional text written to the standard input of the command, then end-of-file.  It is written
+                          again on every attempt of a repeating action pattern and is never logged.
 
             :returns: The status, stderr and stdout from the command that was run.
+
+            :raises SemanticError: When ``stdin`` is given for a command that runs with a PTY or in an interactive session.
         """
         # Go through the overrides and if they are not passed use the agent defaults.
         if pty_params is None:
@@ -608,6 +693,9 @@ class SshBase(ISystemContext):
 
         if aspects is None:
             aspects = self._aspects
+
+        # Refuse stdin before anything is sent where it cannot reach the command's standard input.
+        self._check_stdin_usable(stdin, pty_params)
 
         if user is not None:
             if self._users is None:
@@ -624,6 +712,16 @@ class SshBase(ISystemContext):
         monitor_delay = aspects.monitor_delay
         logging_pattern = aspects.logging_pattern
 
+        # The stdin argument is only passed when it is given, so overrides of '_ssh_execute_command' written
+        # before it existed keep working for every call that does not use it.
+        exec_kwargs = {
+            "pty_params": pty_params,
+            "inactivity_timeout": inactivity_timeout,
+            "inactivity_interval": inactivity_interval
+        }
+        if stdin is not None:
+            exec_kwargs["stdin"] = stdin
+
         status, stdout, stderr = None, None, None
 
         this_thr = threading.current_thread()
@@ -635,8 +733,7 @@ class SshBase(ISystemContext):
             # Setup a monitored scope for the call to the remote device in case of timeout failure
             with MonitoredScope("RUNCMD-SINGULAR", monmsg, completion_toctx, notify_delay=monitor_delay) as _:
 
-                status, stdout, stderr = self._ssh_execute_command(ssh_runner, command, pty_params=pty_params,
-                    inactivity_timeout=inactivity_timeout, inactivity_interval=inactivity_interval)
+                status, stdout, stderr = self._ssh_execute_command(ssh_runner, command, **exec_kwargs)
 
             stdout, stderr = self._apply_decode_errors(stdout, stderr, aspects)
             self._log_command_result(command, status, stdout, stderr, exp_status, logging_pattern)
@@ -650,8 +747,7 @@ class SshBase(ISystemContext):
 
                 # Setup a monitored scope for the call to the remote device in case of timeout failure
                 with MonitoredScope("RUNCMD-DO_UNTIL_SUCCESS", monmsg, completion_toctx, notify_delay=monitor_delay) as _:
-                    status, stdout, stderr = self._ssh_execute_command(ssh_runner, command, pty_params=pty_params,
-                        inactivity_timeout=inactivity_timeout, inactivity_interval=inactivity_interval)
+                    status, stdout, stderr = self._ssh_execute_command(ssh_runner, command, **exec_kwargs)
 
                 stdout, stderr = self._apply_decode_errors(stdout, stderr, aspects)
                 self._log_command_result(command, status, stdout, stderr, exp_status, logging_pattern)
@@ -687,8 +783,7 @@ class SshBase(ISystemContext):
             while True:
 
                 with MonitoredScope("RUNCMD-DO_WHILE_SUCCESS", monmsg, completion_toctx, notify_delay=monitor_delay) as _:
-                    status, stdout, stderr = self._ssh_execute_command(ssh_runner, command, pty_params=pty_params,
-                        inactivity_timeout=inactivity_timeout, inactivity_interval=inactivity_interval)
+                    status, stdout, stderr = self._ssh_execute_command(ssh_runner, command, **exec_kwargs)
 
                 stdout, stderr = self._apply_decode_errors(stdout, stderr, aspects)
                 self._log_command_result(command, status, stdout, stderr, exp_status, logging_pattern)
@@ -792,9 +887,8 @@ class SshBase(ISystemContext):
         """
         preferred_key_types = [
             ("RSA", SshRSAKey),
-            ("Ed25519", SshEd25519Key)
-            # ("ECDSA", getattr(paramiko, "ECDSAKey", None)),
-            # ("DSS", getattr(paramiko, "DSSKey", None))
+            ("Ed25519", SshEd25519Key),
+            ("ECDSA", SshECDSAKey)
         ]
 
         key_types: list[Tuple[str, type]] = []
@@ -859,7 +953,8 @@ class SshBase(ISystemContext):
         errmsg = f"ERROR: Unable to load private keyfile={keyfile}. Tried {attempted_formats} formats."
         raise ConfigurationError(errmsg)
 
-    def _ssh_execute_command(self, ssh_runner, command: str, pty_params=None, inactivity_timeout: float=DEFAULT_SSH_TIMEOUT, inactivity_interval: float=DEFAULT_SSH_RETRY_INTERVAL, chunk_size: int=1024) -> Tuple[int, str, str]: # pylint: disable=no-self-use
+    def _ssh_execute_command(self, ssh_runner, command: str, pty_params=None, inactivity_timeout: float=DEFAULT_SSH_TIMEOUT, inactivity_interval: float=DEFAULT_SSH_RETRY_INTERVAL, chunk_size: int=1024,
+                             *, stdin: Optional[str] = None) -> Tuple[int, str, str]: # pylint: disable=no-self-use
         """
             Private helper method used to route the command running parameters to the correct routine based on whether the command is being run interactively
             through a session or is a single run command from an SshAgent.
@@ -870,6 +965,43 @@ class SshBase(ISystemContext):
             :param inactivity_timeout: A timeout for inactivity between the local machine and remote machine.
             :param inactivity_interval: The interval to wait between attempts to interact or read from the remote machine.
             :param chunk_size: The size of the buffer to use when reading results from the remote machine.
+            :param stdin: Optional text written to the standard input of the command, followed by end-of-file.
         """
-        status, stdout, stderr = ssh_execute_command(ssh_runner, command, pty_params=pty_params, inactivity_timeout=inactivity_timeout, inactivity_interval=inactivity_interval, chunk_size=chunk_size)
+        exec_kwargs = {
+            "pty_params": pty_params,
+            "inactivity_timeout": inactivity_timeout,
+            "inactivity_interval": inactivity_interval,
+            "chunk_size": chunk_size
+        }
+        if stdin is not None:
+            exec_kwargs["input"] = create_redacted_input(stdin)
+
+        status, stdout, stderr = ssh_execute_command(ssh_runner, command, **exec_kwargs)
         return status, stdout, stderr
+
+    def _check_stdin_usable(self, stdin: Optional[str], pty_params: Optional[dict]):
+        """
+            Checks that text for the standard input of a command can be delivered.  It is written to an exec channel
+            and followed by end-of-file.  On a PTY the terminal echoes it back into the output and end-of-file never
+            reaches the command, so that combination is refused instead of being ignored.
+
+            :param stdin: The text for the standard input of the command, or ``None``.
+            :param pty_params: The PTY parameters the command would run with, after the defaults were applied.
+
+            :raises SemanticError: When ``stdin`` is not a ``str`` or the command would run with a PTY.
+        """
+        if stdin is not None:
+            if not isinstance(stdin, str):
+                errmsg = "The 'stdin' parameter of run_cmd must be a 'str', not '{}'.".format(type(stdin).__name__)
+                raise SemanticError(errmsg) from None
+
+            if pty_params is not None:
+                errmsg_lines = [
+                    "The 'stdin' parameter of run_cmd cannot be used with a PTY ('pty_params' given to the call or to the agent/session).",
+                    "The terminal would echo the input into the output and the command would never see end-of-file.",
+                    "Run the command without 'pty_params' to pass it 'stdin'."
+                ]
+                errmsg = os.linesep.join(errmsg_lines)
+                raise SemanticError(errmsg) from None
+
+        return

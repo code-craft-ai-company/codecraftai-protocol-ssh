@@ -538,13 +538,15 @@ def load_server_host_key_file(filename: str, password=None) -> HostKey:
 
 def load_private_key(data, password=None) -> HostKey:
     """
-        Loads a private key of any supported type (RSA or Ed25519) from its text form.
+        Loads a private key of any supported type (RSA, Ed25519 or ECDSA on P-256, P-384 or P-521) from its text
+        form.
 
         :param data: The private key as ``bytes``, ``str`` or a file-like object.
         :param password: The passphrase that protects the key, or ``None``.
 
-        :returns: An :class:`SshRSAKey` or :class:`SshEd25519Key`.
-        :raises: ValueError if the data is not a private key of a supported type.
+        :returns: An :class:`SshRSAKey`, :class:`SshEd25519Key` or :class:`SshECDSAKey`.
+        :raises: ValueError if the data is not a private key of a supported type (an ECDSA key on another curve
+                 included).
     """
     p_key = load_private_key_material(data, password)
 
@@ -552,8 +554,12 @@ def load_private_key(data, password=None) -> HostKey:
         rtnval = SshRSAKey(key=p_key)
     elif isinstance(p_key, ed25519.Ed25519PrivateKey):
         rtnval = SshEd25519Key(key=p_key)
+    elif isinstance(p_key, ec.EllipticCurvePrivateKey):
+        # W12 P1 (D60): ECDSA user keys, as paramiko and OpenSSH accept them.
+        rtnval = SshECDSAKey(key=p_key)
     else:
-        errmsg = "Unsupported private key type '{}'; RSA and Ed25519 keys are supported.".format(type(p_key).__name__)
+        errmsg = "Unsupported private key type '{}'; RSA, Ed25519 and ECDSA keys are supported.".format(
+            type(p_key).__name__)
         raise ValueError(errmsg)
 
     return rtnval
@@ -561,12 +567,12 @@ def load_private_key(data, password=None) -> HostKey:
 
 def load_private_key_file(filename: str, password=None) -> HostKey:
     """
-        Loads a private key of any supported type (RSA or Ed25519) from a file.
+        Loads a private key of any supported type (RSA, Ed25519 or ECDSA) from a file.
 
         :param filename: The path of the private key file.
         :param password: The passphrase that protects the key, or ``None``.
 
-        :returns: An :class:`SshRSAKey` or :class:`SshEd25519Key`.
+        :returns: An :class:`SshRSAKey`, :class:`SshEd25519Key` or :class:`SshECDSAKey`.
         :raises: OSError if the file cannot be read, ValueError if it does not hold a supported private key.
     """
     with open(filename, "rb") as kfile:
