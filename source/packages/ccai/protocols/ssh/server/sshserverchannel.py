@@ -348,8 +348,19 @@ class SshServerChannel(SshChannel):
             Data after the client's EOF is a protocol violation (RFC 4254 section 5.3) that OpenSSH tolerates:
             like sshd, the server discards it and gives the window back.
 
+            Data that arrives after the server closed the channel was in flight when the client got our
+            SSH_MSG_CHANNEL_CLOSE (RFC 4254 section 5.3); no window is given back after the close, so it is
+            discarded without the window check, as sshd does for a closing channel.
+
             :raises: ProtocolError for an oversized packet or a window overrun, which ends the connection.
         """
+        with self._window_condition:
+            closing = self.closed
+        if closing is True:
+            logger.debug("Discarding %d bytes the SSH client sent on channel %s after the server closed it.",
+                         len(data), self.local_id)
+            return
+
         self._check_received_length(len(data))
         if self.eof_received is True:
             logger.debug("Discarding %d bytes the SSH client sent on channel %s after its EOF.", len(data),
