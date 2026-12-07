@@ -15,18 +15,21 @@ __credits__ = []
 from typing import Dict, Optional, Sequence, Union, Tuple
 
 from types import TracebackType
+import os
+import re
+import secrets
 import socket
 import time
 
 from ccai.protocols.ssh.sshclient import SshClient
 
-from ccai.errors.exceptions import UnExpectedSessionClosureError
+from ccai.errors.exceptions import SemanticError, UnExpectedSessionClosureError
 
 from ccai.xmodules.xlogging.enhancedloggers import getEnhancedLogger
 
 from ccai.credentials.sshcredential import SshCredential
 
-from ccai.interop.aspects import AspectsCmd, DEFAULT_CMD_ASPECTS
+from ccai.aspects.aspectscmd import AspectsCmd, DEFAULT_CMD_ASPECTS
 from ccai.protocols.ssh.sshconst import (
     SshJumpParams,
     DEFAULT_SSH_TIMEOUT,
@@ -35,12 +38,17 @@ from ccai.protocols.ssh.sshconst import (
     INTERACTIVE_PROMPT_BYTES
 )
 from ccai.protocols.ssh.sshhelpers import (
+    REGEX_BRACKETED_PASTE_TOGGLE,
+    create_redacted_input,
     ssh_execute_command,
     ssh_execute_command_in_channel
 )
 from ccai.protocols.ssh.sshbase import SshBase
 
 logger = getEnhancedLogger()
+
+# Terminal control sequences (CSI and OSC) a shell may print around its prompt, as bytes.
+REGEX_TERMINAL_ESCAPE_BYTES = re.compile(rb"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
 
 class SshSession(SshBase):
     """
@@ -115,51 +123,18 @@ class SshSession(SshBase):
                     channel.request_pty()
 
                 channel.request_shell()
-                channel.send("export PS1=%s\n" % INTERACTIVE_PROMPT)
 
-                leader = b""
-                max_leader_size = 8192  # Limit accumulated data to prevent memory issues
-                start_time = time.time()
+                # The start-up handshake: set the prompt, stop PROMPT_COMMAND from printing before each prompt
+                # (macOS bash's update_terminal_cwd), then print a marker that only the shell's evaluation produces
+                # (the tty echo shows 'CCAI_READY_""<token>', the output 'CCAI_READY_<token>').  The shell is ready
+                # once its prompt follows the evaluated marker; a prompt or a quiet period before it proves nothing.
+                token = secrets.token_hex(8)
+                marker = ("CCAI_READY_" + token).encode("ascii")
+                channel.send("export PS1=%s; unset PROMPT_COMMAND; echo CCAI_READY_\"\"%s\n" % (INTERACTIVE_PROMPT, token))
 
                 prompt_received = False
                 try:
-                    while True:
-                        # Check for overall timeout using aspects inactivity_timeout
-                        if time.time() - start_time > inactivity_timeout:
-                            logger.error("Interactive shell initialization timeout after %s seconds", inactivity_timeout)
-                            break
-                            
-                        # recv() returns no data both when nothing arrived within the read timeout and at
-                        # the end of the stream.
-                        out = channel.recv(1028, timeout=self._read_timeout)
-                        if len(out) == 0:
-                            if channel.closed is True or channel.eof_received is True:
-                                raise UnExpectedSessionClosureError("The interactive shell closed its channel during initialization.")
-
-                            if len(leader) == 0:
-                                # Nothing at all was received; we are likely at the command prompt
-                                # and there is nothing to read.
-                                prompt_received = True  # Assume we're at the prompt
-                                break
-
-                            # The shell has started answering but the new prompt has not arrived
-                            # yet; keep waiting until the inactivity timeout.
-                            continue
-
-                        leader += out
-                        
-                        # Prevent unlimited memory growth
-                        if len(leader) > max_leader_size:
-                            # Keep only the last portion of the data
-                            leader = leader[-max_leader_size//2:]
-                            
-                        # Check if we've received the prompt we're looking for.  The tty echo of our
-                        # 'export PS1=...' line contains the prompt text too; only a prompt that is
-                        # not part of that echo means the shell is ready for the first command.
-                        if self._contains_interactive_prompt(leader):
-                            prompt_received = True
-                            break
-                            
+                    prompt_received = self._wait_for_ready_marker(channel, marker, inactivity_timeout)
                 except Exception as e:
                     logger.error("Exception during interactive shell initialization: %s", e)
                     # Clean up resources on failure
@@ -383,7 +358,8 @@ class SshSession(SshBase):
         errmsg = "Session closed due to reboot."
         raise UnExpectedSessionClosureError(errmsg)
 
-    def run_cmd(self, command: str, exp_status: Union[int, Sequence]=0, user: Optional[str] = None, pty_params: dict = None, aspects: Optional[AspectsCmd] = None) -> Tuple[int, str, str]:
+    def run_cmd(self, command: str, exp_status: Union[int, Sequence]=0, user: Optional[str] = None, pty_params: dict = None, aspects: Optional[AspectsCmd] = None,
+                *, stdin: Optional[str] = None) -> Tuple[int, str, str]:
         """
             Runs a command on the designated host using the current session SSH session and client.
 
@@ -391,11 +367,22 @@ class SshSession(SshBase):
             :param exp_status: An integer or sequence of integers that specify the set of expected status codes from the command.
             :param pty_params: The pty parameters to use to request a PTY when running the command.
             :param aspects: The run aspects to use when running the command.
+            :param stdin: Optional text written to the standard input of the command (UTF-8, exactly as given), then
+                          end-of-file.  It is never logged.  It needs a non-interactive session and a command
+                          without a PTY.
 
             :returns: The status, stderr and stdout from the command that was run.
-        """
 
-        status, stdout, stderr = self._run_cmd(self._ssh_runner, command, exp_status=exp_status, user=user, pty_params=pty_params, aspects=aspects)
+            :raises SemanticError: When ``stdin`` is not a ``str``, or is given to an interactive session or for a
+                                   command that runs with a PTY.
+        """
+        # The stdin argument is only passed when it is given, so overrides of '_run_cmd' written before it
+        # existed keep working for every call that does not use it.
+        run_kwargs = {}
+        if stdin is not None:
+            run_kwargs["stdin"] = stdin
+
+        status, stdout, stderr = self._run_cmd(self._ssh_runner, command, exp_status=exp_status, user=user, pty_params=pty_params, aspects=aspects, **run_kwargs)
 
         return status, stdout, stderr
 
@@ -442,6 +429,62 @@ class SshSession(SshBase):
             ssh_client = super()._create_client(session_user=session_user)
         return ssh_client
 
+    def _wait_for_ready_marker(self, channel, marker: bytes, inactivity_timeout: float) -> bool:
+        """
+            Reads the interactive shell's start-up output until the evaluated ready marker has arrived and is
+            followed by the interactive prompt (bracketed paste switches and other terminal control sequences
+            around the prompt are ignored).  Everything before the marker (a banner, the first prompts, the tty
+            echo of the handshake line) is discarded.
+
+            :param channel: The shell channel.
+            :param marker: The marker the shell prints, ``CCAI_READY_<token>``.
+            :param inactivity_timeout: The seconds to wait in total (from the aspects).
+
+            :returns: True once the shell is ready, False if the timeout expired first.
+            :raises: UnExpectedSessionClosureError if the shell closes its channel.
+        """
+        ready = False
+        # Bounded: before the marker only the last bytes that could hold a split marker are kept; after it, only
+        # the output since the marker, which is a newline and the prompt.
+        max_leader_size = 8192
+        leader = b""
+        after_marker = None
+        start_time = time.time()
+
+        while True:
+            if time.time() - start_time > inactivity_timeout:
+                logger.error("Interactive shell initialization timeout after %s seconds", inactivity_timeout)
+                break
+
+            # recv() returns no data both when nothing arrived within the read timeout and at the end of the stream.
+            out = channel.recv(1028, timeout=self._read_timeout)
+            if len(out) == 0:
+                if channel.closed is True or channel.eof_received is True:
+                    raise UnExpectedSessionClosureError("The interactive shell closed its channel during initialization.")
+                continue
+
+            if after_marker is None:
+                leader += out
+                index = leader.find(marker)
+                if index < 0:
+                    if len(leader) > max_leader_size:
+                        leader = leader[-len(marker):]
+                    continue
+                after_marker = leader[index + len(marker):]
+                leader = b""
+            else:
+                after_marker += out
+                if len(after_marker) > max_leader_size:
+                    after_marker = after_marker[-max_leader_size // 2:]
+
+            cleaned = REGEX_BRACKETED_PASTE_TOGGLE.sub(b"", after_marker)
+            cleaned = REGEX_TERMINAL_ESCAPE_BYTES.sub(b"", cleaned)
+            if cleaned.endswith(INTERACTIVE_PROMPT_BYTES):
+                ready = True
+                break
+
+        return ready
+
     @staticmethod
     def _contains_interactive_prompt(leader: bytes) -> bool:
         """
@@ -467,7 +510,32 @@ class SshSession(SshBase):
 
         return found
 
-    def _ssh_execute_command(self, ssh_runner, command: str, pty_params=None, inactivity_timeout: float=DEFAULT_SSH_TIMEOUT, inactivity_interval: float=DEFAULT_SSH_RETRY_INTERVAL, chunk_size: int=1024) -> Tuple[int, str, str]:
+    def _check_stdin_usable(self, stdin: Optional[str], pty_params: Optional[dict]):
+        """
+            Checks that text for the standard input of a command can be delivered.  An interactive session runs its
+            commands in one shell on a PTY, which has no per-command standard input to write to and close, so
+            ``stdin`` is refused there; otherwise the checks of :meth:`SshBase._check_stdin_usable` apply.
+
+            :param stdin: The text for the standard input of the command, or ``None``.
+            :param pty_params: The PTY parameters the command would run with, after the defaults were applied.
+
+            :raises SemanticError: When ``stdin`` is given to an interactive session, is not a ``str`` or the command
+                                   would run with a PTY.
+        """
+        if stdin is not None and self._interactive:
+            errmsg_lines = [
+                "The 'stdin' parameter of run_cmd cannot be used with an interactive SshSession.",
+                "Its commands run in one shell on a PTY, which has no per-command standard input to close.",
+                "Open the session with interactive=False to pass a command 'stdin'."
+            ]
+            errmsg = os.linesep.join(errmsg_lines)
+            raise SemanticError(errmsg) from None
+
+        super()._check_stdin_usable(stdin, pty_params)
+        return
+
+    def _ssh_execute_command(self, ssh_runner, command: str, pty_params=None, inactivity_timeout: float=DEFAULT_SSH_TIMEOUT, inactivity_interval: float=DEFAULT_SSH_RETRY_INTERVAL, chunk_size: int=1024,
+                             *, stdin: Optional[str] = None) -> Tuple[int, str, str]:
         """
             Private helper method used to route the command running parameters to the correct routine based on whether the command is being run interactively
             through a session or is a single run command from an SshAgent.
@@ -480,7 +548,16 @@ class SshSession(SshBase):
             :param chunk_size: The size of the buffer to use when reading results from the remote machine.
         """
         if self._interactive:
+            # Never drop a stdin silently; '_run_cmd' refuses it before this point.
+            self._check_stdin_usable(stdin, pty_params)
             status, stdout, stderr = ssh_execute_command_in_channel(ssh_runner, command, read_timeout=self._read_timeout, inactivity_timeout=inactivity_timeout, inactivity_interval=inactivity_interval)
         else:
-            status, stdout, stderr = ssh_execute_command(ssh_runner, command, pty_params=pty_params, inactivity_timeout=inactivity_timeout, inactivity_interval=inactivity_interval)
+            exec_kwargs = {
+                "pty_params": pty_params,
+                "inactivity_timeout": inactivity_timeout,
+                "inactivity_interval": inactivity_interval
+            }
+            if stdin is not None:
+                exec_kwargs["input"] = create_redacted_input(stdin)
+            status, stdout, stderr = ssh_execute_command(ssh_runner, command, **exec_kwargs)
         return status, stdout, stderr

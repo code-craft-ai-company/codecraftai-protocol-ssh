@@ -7,7 +7,8 @@ import stat
 import struct
 import logging
 import threading
-from typing import Optional
+import time
+from typing import Optional, Tuple
 
 from ccai.protocols.ssh import sshconstants
 from ccai.protocols.ssh.sshpacket import SshPacket
@@ -52,6 +53,12 @@ MAX_SFTP_MESSAGE_LENGTH = 256 * 1024
 # this size (it is the size paramiko and OpenSSH use).
 SFTP_TRANSFER_CHUNK_SIZE = 32768
 
+# The OpenSSH extension that renames over an existing target (POSIX rename(2)); SSH_FXP_RENAME refuses that.
+SFTP_EXTENSION_POSIX_RENAME = "posix-rename@openssh.com"
+
+# The most extensions accepted in the server's SSH_FXP_VERSION; OpenSSH's server announces about a dozen.
+MAX_SFTP_EXTENSIONS = 256
+
 class SshSFTPClient:
     """
     SFTP Client implementation.
@@ -63,6 +70,9 @@ class SshSFTPClient:
         # The directory that relative paths are resolved against, set by chdir().  While it is None relative
         # paths are sent as they are and the server resolves them against its default directory.
         self._cwd = None
+        # The protocol version and the extensions (name -> data) of the server's SSH_FXP_VERSION.
+        self.server_version = None
+        self.extensions = {}
         self.channel.request_subsystem("sftp")
         self._init_sftp()
 
@@ -77,10 +87,39 @@ class SshSFTPClient:
         msg_id, payload = self._recv_packet()
         if msg_id != sshconstants.SSH_FXP_VERSION:
             raise SshSFTPError(f"Expected SSH_FXP_VERSION, got {msg_id}")
-        
-        # Parse version
-        version = struct.unpack('>I', payload[:4])[0]
-        logger.info(f"SFTP Version: {version}")
+
+        version, extensions = self._parse_version(payload)
+        self.server_version = version
+        self.extensions = extensions
+        logger.info("SFTP Version: %s, extensions: %s", version, sorted(extensions))
+
+    @staticmethod
+    def _parse_version(payload: bytes) -> Tuple[int, dict]:
+        """
+            Parses the body of SSH_FXP_VERSION: uint32 version, then pairs of strings (extension name and data) to
+            the end of the message (draft-ietf-secsh-filexfer-02 section 4).
+
+            :param payload: The message after its type byte.
+
+            :returns: ``(version, {name: data})``.
+            :raises: SshSFTPError if the version is missing or an extension pair is truncated or there are more
+                     than MAX_SFTP_EXTENSIONS.
+        """
+        pkt = SshPacket(payload=payload)
+        extensions = {}
+        try:
+            version = pkt.get_uint32()
+            while len(pkt.remaining) > 0:
+                if len(extensions) >= MAX_SFTP_EXTENSIONS:
+                    raise SshSFTPError("The SFTP server announced more than {} extensions.".format(
+                        MAX_SFTP_EXTENSIONS))
+                name = pkt.get_string().decode("utf-8", errors="replace")
+                data = pkt.get_string()
+                extensions[name] = data
+        except (IndexError, struct.error) as parse_err:
+            raise SshSFTPError("The SFTP server's SSH_FXP_VERSION message is malformed.") from parse_err
+        rtnval = (version, extensions)
+        return rtnval
 
     def open(self, filename: str, pflags: int = 0, attrs: dict = None) -> bytes:
         """
@@ -368,6 +407,191 @@ class SshSFTPClient:
             else:
                 rtnval = self._cwd + "/" + path
         return rtnval
+
+    # ----------------------------------------------------------------------------------------------------------
+    # Changes other than file content (W12 P1), with the names and signatures of paramiko.SFTPClient.
+
+    def rename(self, oldpath: str, newpath: str):
+        """
+            Renames a file or directory (SSH_FXP_RENAME).  Like ``paramiko.SFTPClient.rename`` (and OpenSSH's
+            server) it fails if ``newpath`` exists; use :meth:`posix_rename` to replace it.
+
+            :raises: SshSFTPFileNotFoundError, SshSFTPPermissionError, SshSFTPError (an existing target).
+        """
+        old_remote = self._adjust_cwd(oldpath)
+        new_remote = self._adjust_cwd(newpath)
+        pkt = SshPacket()
+        pkt.add_string(old_remote)
+        pkt.add_string(new_remote)
+        self._status_request(sshconstants.SSH_FXP_RENAME, pkt.payload, old_remote)
+        return
+
+    def posix_rename(self, oldpath: str, newpath: str):
+        """
+            Renames a file or directory and replaces an existing ``newpath`` atomically, with OpenSSH's
+            "posix-rename@openssh.com" extension (``paramiko.SFTPClient.posix_rename``).
+
+            :raises: SshSFTPError if the server does not announce the extension; the errors of :meth:`rename`.
+        """
+        if SFTP_EXTENSION_POSIX_RENAME not in self.extensions:
+            raise SshSFTPError("The SFTP server does not support the '{}' extension; use rename().".format(
+                SFTP_EXTENSION_POSIX_RENAME))
+        old_remote = self._adjust_cwd(oldpath)
+        new_remote = self._adjust_cwd(newpath)
+        pkt = SshPacket()
+        pkt.add_string(SFTP_EXTENSION_POSIX_RENAME)
+        pkt.add_string(old_remote)
+        pkt.add_string(new_remote)
+        self._status_request(sshconstants.SSH_FXP_EXTENDED, pkt.payload, old_remote)
+        return
+
+    def remove(self, path: str):
+        """
+            Removes a file (SSH_FXP_REMOVE); not a directory, see :meth:`rmdir`.
+
+            :raises: SshSFTPFileNotFoundError, SshSFTPPermissionError, SshSFTPError
+        """
+        remote_path = self._adjust_cwd(path)
+        pkt = SshPacket()
+        pkt.add_string(remote_path)
+        self._status_request(sshconstants.SSH_FXP_REMOVE, pkt.payload, remote_path)
+        return
+
+    def unlink(self, path: str):
+        """
+            The same as :meth:`remove`.
+        """
+        self.remove(path)
+        return
+
+    def mkdir(self, path: str, mode: int = 0o777):
+        """
+            Creates a directory (SSH_FXP_MKDIR) with the permission bits ``mode`` (the server's umask may clear
+            some of them).
+
+            :raises: SshSFTPPermissionError, SshSFTPError (for example an existing path)
+        """
+        remote_path = self._adjust_cwd(path)
+        pkt = SshPacket()
+        pkt.add_string(remote_path)
+        pkt.add_bytes(self._encode_attrs(mode=mode))
+        self._status_request(sshconstants.SSH_FXP_MKDIR, pkt.payload, remote_path)
+        return
+
+    def rmdir(self, path: str):
+        """
+            Removes an empty directory (SSH_FXP_RMDIR).
+
+            :raises: SshSFTPFileNotFoundError, SshSFTPPermissionError, SshSFTPError (for example not empty)
+        """
+        remote_path = self._adjust_cwd(path)
+        pkt = SshPacket()
+        pkt.add_string(remote_path)
+        self._status_request(sshconstants.SSH_FXP_RMDIR, pkt.payload, remote_path)
+        return
+
+    def setstat(self, path: str, attributes: SshSFTPAttributes):
+        """
+            Changes the attributes of a path (SSH_FXP_SETSTAT): the ``st_size``, ``st_uid``/``st_gid``,
+            ``st_mode`` and ``st_atime``/``st_mtime`` of ``attributes`` that are not ``None``.
+
+            :raises: SshSFTPFileNotFoundError, SshSFTPPermissionError, SshSFTPError
+        """
+        remote_path = self._adjust_cwd(path)
+        pkt = SshPacket()
+        pkt.add_string(remote_path)
+        pkt.add_bytes(self._encode_attrs(size=attributes.st_size, uid=attributes.st_uid, gid=attributes.st_gid,
+                                         mode=attributes.st_mode, atime=attributes.st_atime,
+                                         mtime=attributes.st_mtime))
+        self._status_request(sshconstants.SSH_FXP_SETSTAT, pkt.payload, remote_path)
+        return
+
+    def chmod(self, path: str, mode: int):
+        """
+            Sets the permission bits of a path, as :func:`os.chmod`.
+        """
+        self.setstat(path, SshSFTPAttributes(mode=mode))
+        return
+
+    def chown(self, path: str, uid: int, gid: int):
+        """
+            Sets the owner and group of a path, as :func:`os.chown`.
+        """
+        self.setstat(path, SshSFTPAttributes(uid=uid, gid=gid))
+        return
+
+    def utime(self, path: str, times: Optional[Tuple[float, float]]):
+        """
+            Sets the access and modification times of a path, as :func:`os.utime`: ``times`` is ``(atime, mtime)``
+            in seconds since the epoch, or ``None`` for now.  SFTP v3 carries whole seconds.
+        """
+        if times is None:
+            now = time.time()
+            times = (now, now)
+        atime, mtime = times
+        self.setstat(path, SshSFTPAttributes(atime=int(atime), mtime=int(mtime)))
+        return
+
+    def truncate(self, path: str, size: int):
+        """
+            Sets the size of a file, as :func:`os.truncate`.
+        """
+        self.setstat(path, SshSFTPAttributes(size=size))
+        return
+
+    @staticmethod
+    def _encode_attrs(size: Optional[int] = None, uid: Optional[int] = None, gid: Optional[int] = None,
+                      mode: Optional[int] = None, atime: Optional[int] = None, mtime: Optional[int] = None) -> bytes:
+        """
+            Encodes SFTP v3 ATTRS with the fields that are given.  The owner needs both ``uid`` and ``gid``, the
+            times both ``atime`` and ``mtime`` (the protocol sends them together).
+
+            :returns: The encoded attributes.
+            :raises: SshSFTPError if only one of a pair is given.
+        """
+        if (uid is None) != (gid is None):
+            raise SshSFTPError("SFTP sets the owner and the group together; give both uid and gid.")
+        if (atime is None) != (mtime is None):
+            raise SshSFTPError("SFTP sets the access and modification times together; give both.")
+
+        flags = 0
+        body = SshPacket()
+        if size is not None:
+            flags |= sshconstants.SSH_FILEXFER_ATTR_SIZE
+            body.add_uint64(size)
+        if uid is not None:
+            flags |= sshconstants.SSH_FILEXFER_ATTR_UIDGID
+            body.add_uint32(uid)
+            body.add_uint32(gid)
+        if mode is not None:
+            flags |= sshconstants.SSH_FILEXFER_ATTR_PERMISSIONS
+            body.add_uint32(mode)
+        if atime is not None:
+            flags |= sshconstants.SSH_FILEXFER_ATTR_ACMODTIME
+            body.add_uint32(atime & 0xFFFFFFFF)
+            body.add_uint32(mtime & 0xFFFFFFFF)
+
+        rtnval = struct.pack(">I", flags) + bytes(body.payload)
+        return rtnval
+
+    def _status_request(self, msg_type: int, body: bytes, path: Optional[str]):
+        """
+            Sends a request whose answer is an SSH_FXP_STATUS and raises for anything but SSH_FX_OK.
+
+            :param msg_type: The request type.
+            :param body: The request after its id.
+            :param path: The path, for the error.
+        """
+        req_id = self._next_id()
+        pkt = SshPacket()
+        pkt.add_uint32(req_id)
+        pkt.add_bytes(body)
+        self._send_packet(msg_type, pkt.payload)
+        msg_id, payload = self._recv_packet()
+        if msg_id != sshconstants.SSH_FXP_STATUS:
+            raise SshSFTPError(f"Unexpected message {msg_id}")
+        self._check_status(payload, req_id, path=path)
+        return
 
     def _request_stat(self, path: str, msg_code: int) -> SshSFTPAttributes:
         remote_path = self._adjust_cwd(path)

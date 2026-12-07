@@ -74,6 +74,39 @@ HOST_KEY_ALGORITHMS = {
 
 DEFAULT_TEST_TIMEOUT = 60.0
 
+# A relay between its standard input / output and a TCP connection: the ProxyCommand of the tests.  Binary,
+# unbuffered I/O, so it behaves the same on POSIX and Windows.
+RELAY_SCRIPT = """
+import socket
+import sys
+import threading
+
+sock = socket.create_connection((sys.argv[1], int(sys.argv[2])))
+
+
+def upstream():
+    source = sys.stdin.buffer.raw
+    while True:
+        data = source.read(65536)
+        if not data:
+            break
+        sock.sendall(data)
+    try:
+        sock.shutdown(socket.SHUT_WR)
+    except OSError:
+        pass
+
+
+threading.Thread(target=upstream, name="relay-upstream", daemon=True).start()
+sink = sys.stdout.buffer
+while True:
+    data = sock.recv(65536)
+    if not data:
+        break
+    sink.write(data)
+    sink.flush()
+"""
+
 _KEY_CACHE = {}
 _KEY_LOCK = threading.Lock()
 
@@ -619,14 +652,14 @@ class SshServerTestCase(unittest.TestCase):
         rtnval = self.start_server(config=config, aspects=aspects, handler_factory=handler_factory)
         return rtnval
 
-    def new_agent(self, server: SshServer, **kwargs):
+    def new_agent(self, server: SshServer, credential=None, **kwargs):
         """
-            An SshAgent for the server that logs in with PASSWORD and verifies the host key against a known_hosts
-            file; $HOME points at a private directory so ~/.ssh is never read.
+            An SshAgent for the server that logs in with PASSWORD (or ``credential``) and verifies the host key
+            against a known_hosts file; $HOME points at a private directory so ~/.ssh is never read.
         """
         from unittest import mock
         from ccai.credentials.sshcredential import SshCredential
-        from ccai.interop.aspects import AspectsCmd
+        from ccai.aspects.aspectscmd import AspectsCmd
         from ccai.protocols.ssh.sshagent import SshAgent
 
         home = self.private_dir()
@@ -638,7 +671,8 @@ class SshServerTestCase(unittest.TestCase):
         with open(known_hosts, "w", encoding="ascii") as known_hosts_file:
             for key in server.host_keys:
                 known_hosts_file.write("{} {} {}\n".format(name, key.get_name(), _b64(key.as_bytes())))
-        credential = SshCredential(identifier="s2-test", categories=["ssh"], username=USERNAME, password=PASSWORD)
+        if credential is None:
+            credential = SshCredential(identifier="s2-test", categories=["ssh"], username=USERNAME, password=PASSWORD)
         options = {"port": server.port, "verify_host_keys": True, "known_hosts_path": known_hosts,
                    "aspects": AspectsCmd(connection_timeout=20, inactivity_timeout=30, inactivity_interval=0.05,
                                          completion_timeout=60, completion_interval=1, monitor_delay=60)}

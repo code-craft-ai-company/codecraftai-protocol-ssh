@@ -58,6 +58,9 @@ DEFAULT_SEND_TIMEOUT = 300.0
 DEFAULT_SHUTDOWN_TIMEOUT = 10.0
 DEFAULT_CONNECT_TIMEOUT = 10.0
 DEFAULT_CHANNEL_OPEN_TIMEOUT = 30.0
+# The client-alive probe (sshd's ClientAliveInterval / ClientAliveCountMax) is off by default, as in sshd; when an
+# interval is set, the connection is dropped after this many unanswered probes (sshd's default count).
+DEFAULT_CLIENT_ALIVE_COUNT_MAX = 3
 
 # The algorithm categories of 'disabled_algorithms': the transport's four plus 'pubkeys', the signature algorithms
 # accepted for public key user authentication (paramiko's name for it).
@@ -103,7 +106,8 @@ class SshServerConfig(Freezable):
                  sftp_max_packet_length: int = DEFAULT_SFTP_MAX_PACKET_LENGTH,
                  sftp_max_read_length: int = DEFAULT_SFTP_MAX_READ_LENGTH,
                  allow_legacy_algorithms: bool = False,
-                 disabled_algorithms: Optional[Mapping[str, Sequence[str]]] = None):
+                 disabled_algorithms: Optional[Mapping[str, Sequence[str]]] = None,
+                 tcp_keepalive: bool = True):
         """
             :param max_connections: The most connections served at once; a client beyond the limit is sent
                                     SSH_MSG_DISCONNECT (TOO_MANY_CONNECTIONS) and dropped.
@@ -130,6 +134,9 @@ class SshServerConfig(Freezable):
                                             after every SHA-2 algorithm, for old clients.  Off by default (D2).
             :param disabled_algorithms: Algorithm names that must not be used, by category: 'kex', 'keys' (host
                                         key algorithms), 'ciphers', 'macs' and 'pubkeys' (user key signatures).
+            :param tcp_keepalive: ``True`` (the default, as sshd's TCPKeepAlive) sets SO_KEEPALIVE on every
+                                  accepted connection, so the operating system eventually detects a client that
+                                  vanished (a half-open connection) and its slot is freed.  ``False`` opts out.
 
             :raises: SemanticError for a value out of range or an unknown category.
         """
@@ -151,6 +158,8 @@ class SshServerConfig(Freezable):
 
         if not isinstance(allow_legacy_algorithms, bool):
             raise SemanticError("SSH server setting 'allow_legacy_algorithms' must be True or False.")
+        if not isinstance(tcp_keepalive, bool):
+            raise SemanticError("SSH server setting 'tcp_keepalive' must be True or False.")
 
         disabled = {}
         if disabled_algorithms is not None:
@@ -178,6 +187,7 @@ class SshServerConfig(Freezable):
                                          max_read_length=sftp_max_read_length)
         self.allow_legacy_algorithms = allow_legacy_algorithms
         self.disabled_algorithms = disabled
+        self.tcp_keepalive = tcp_keepalive
 
         self.freeze()
         return
@@ -186,10 +196,10 @@ class SshServerConfig(Freezable):
         rtnval = ("SshServerConfig(max_connections={}, max_channels_per_connection={}, max_packet_size={}, "
                   "window_size={}, max_auth_attempts={}, max_environment_variables={}, max_remote_forwards={}, "
                   "sftp_max_handles={}, sftp_max_packet_length={}, sftp_max_read_length={}, "
-                  "allow_legacy_algorithms={})").format(
+                  "allow_legacy_algorithms={}, tcp_keepalive={})").format(
             self.max_connections, self.max_channels_per_connection, self.max_packet_size, self.window_size,
             self.max_auth_attempts, self.max_environment_variables, self.max_remote_forwards, self.sftp_max_handles,
-            self.sftp_max_packet_length, self.sftp_max_read_length, self.allow_legacy_algorithms)
+            self.sftp_max_packet_length, self.sftp_max_read_length, self.allow_legacy_algorithms, self.tcp_keepalive)
         return rtnval
 
 
@@ -197,13 +207,16 @@ class SshServerAspects(Aspects):
     """
         The timeout aspects of an :class:`SshServer` (D31): how long a client may take to authenticate, how long
         a write waits for a peer that does not open its channel window, how long shutdown waits for a
-        connection's threads, how long a forwarded connection may take to connect, and how long the client may
-        take to accept a channel the server opens.  The application chooses them; the server never retries on its own.
+        connection's threads, how long a forwarded connection may take to connect, how long the client may take
+        to accept a channel the server opens, and the optional client-alive probe.  The application chooses them;
+        the server never retries on its own.
     """
 
     def __init__(self, *, auth_timeout: float = DEFAULT_AUTH_TIMEOUT, send_timeout: float = DEFAULT_SEND_TIMEOUT,
                  shutdown_timeout: float = DEFAULT_SHUTDOWN_TIMEOUT, connect_timeout: float = DEFAULT_CONNECT_TIMEOUT,
-                 channel_open_timeout: float = DEFAULT_CHANNEL_OPEN_TIMEOUT, logger_name: Optional[str] = None):
+                 channel_open_timeout: float = DEFAULT_CHANNEL_OPEN_TIMEOUT,
+                 client_alive_interval: Optional[float] = None,
+                 client_alive_count_max: int = DEFAULT_CLIENT_ALIVE_COUNT_MAX, logger_name: Optional[str] = None):
         """
             :param auth_timeout: Seconds from accepting a connection until the client must have authenticated
                                  (sshd's LoginGraceTime); the connection is dropped afterwards.
@@ -216,21 +229,33 @@ class SshServerAspects(Aspects):
                                     SSH_OPEN_CONNECT_FAILED.
             :param channel_open_timeout: Seconds the server waits for the client to confirm a "forwarded-tcpip"
                                          channel (a remote forward) before it drops the forwarded connection.
+            :param client_alive_interval: sshd's ClientAliveInterval: after this many seconds without a message
+                                          from an authenticated client, the server sends it a
+                                          keepalive@openssh.com global request that asks for a reply.  ``None``
+                                          (the default, as in sshd) turns the probe off.
+            :param client_alive_count_max: sshd's ClientAliveCountMax: the connection is dropped once this many
+                                           probes in a row went unanswered (any message from the client counts as
+                                           an answer).
             :param logger_name: Optional logger name.
 
-            :raises: SemanticError for a timeout that is not a positive number.
+            :raises: SemanticError for a timeout that is not a positive number or a count out of range.
         """
         _check_seconds("auth_timeout", auth_timeout)
         _check_seconds("send_timeout", send_timeout)
         _check_seconds("shutdown_timeout", shutdown_timeout)
         _check_seconds("connect_timeout", connect_timeout)
         _check_seconds("channel_open_timeout", channel_open_timeout)
+        if client_alive_interval is not None:
+            _check_seconds("client_alive_interval", client_alive_interval)
+        _check_int_range("client_alive_count_max", client_alive_count_max, 1, 1000)
 
         self.auth_timeout = auth_timeout
         self.send_timeout = send_timeout
         self.shutdown_timeout = shutdown_timeout
         self.connect_timeout = connect_timeout
         self.channel_open_timeout = channel_open_timeout
+        self.client_alive_interval = client_alive_interval
+        self.client_alive_count_max = client_alive_count_max
 
         super().__init__(connection_timeout=auth_timeout, completion_timeout=shutdown_timeout, max_attempts=1,
                          logger_name=logger_name)

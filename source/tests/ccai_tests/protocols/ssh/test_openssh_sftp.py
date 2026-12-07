@@ -201,10 +201,9 @@ class TestOpenSshSftp(OpenSshTestCase):
     # ----------------------------------------------------------------------------------------------------------------
     # Changes other than writing file content
 
-    @unittest.expectedFailure
     def test_rename(self):
         """
-            P1 sftp-write: SshSFTPClient has no rename() (SSH_FXP_RENAME).
+            W12 P1 sftp-write: SshSFTPClient.rename() (SSH_FXP_RENAME).
         """
         self.make_file(self.remote("old-name"), b"moved")
 
@@ -214,10 +213,9 @@ class TestOpenSshSftp(OpenSshTestCase):
         self.assertEqual(self.read_file(self.remote("new-name")), b"moved")
         return
 
-    @unittest.expectedFailure
     def test_remove(self):
         """
-            P1 sftp-write: SshSFTPClient has no remove() (SSH_FXP_REMOVE).
+            W12 P1 sftp-write: SshSFTPClient.remove() (SSH_FXP_REMOVE).
         """
         self.make_file(self.remote("doomed"), b"gone")
 
@@ -226,20 +224,18 @@ class TestOpenSshSftp(OpenSshTestCase):
         self.assertFalse(os.path.exists(self.remote("doomed")))
         return
 
-    @unittest.expectedFailure
     def test_mkdir(self):
         """
-            P1 sftp-write: SshSFTPClient has no mkdir() (SSH_FXP_MKDIR).
+            W12 P1 sftp-write: SshSFTPClient.mkdir() (SSH_FXP_MKDIR).
         """
         self.sftp.mkdir(self.remote("new-dir"))
 
         self.assertTrue(os.path.isdir(self.remote("new-dir")))
         return
 
-    @unittest.expectedFailure
     def test_rmdir(self):
         """
-            P1 sftp-write: SshSFTPClient has no rmdir() (SSH_FXP_RMDIR).
+            W12 P1 sftp-write: SshSFTPClient.rmdir() (SSH_FXP_RMDIR).
         """
         os.mkdir(self.remote("old-dir"))
 
@@ -248,10 +244,9 @@ class TestOpenSshSftp(OpenSshTestCase):
         self.assertFalse(os.path.exists(self.remote("old-dir")))
         return
 
-    @unittest.expectedFailure
     def test_chmod_sets_attributes(self):
         """
-            P1 sftp-write: SshSFTPClient has no chmod() / setstat (SSH_FXP_SETSTAT).
+            W12 P1 sftp-write: SshSFTPClient.chmod() / setstat (SSH_FXP_SETSTAT).
         """
         self.make_file(self.remote("mode"), b"m")
         os.chmod(self.remote("mode"), 0o600)
@@ -261,10 +256,9 @@ class TestOpenSshSftp(OpenSshTestCase):
         self.assertEqual(stat.S_IMODE(os.stat(self.remote("mode")).st_mode), 0o640)
         return
 
-    @unittest.expectedFailure
     def test_utime_sets_times(self):
         """
-            P1 sftp-write: SshSFTPClient has no utime() / setstat (SSH_FXP_SETSTAT).
+            W12 P1 sftp-write: SshSFTPClient.utime() / setstat (SSH_FXP_SETSTAT).
         """
         self.make_file(self.remote("times"), b"t")
         when = int(time.time()) - 86400

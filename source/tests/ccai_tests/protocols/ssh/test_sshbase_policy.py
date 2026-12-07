@@ -1,10 +1,12 @@
 import os
+import re
 import tempfile
 import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from ccai.errors.exceptions import ConfigurationError, UnExpectedSessionClosureError
+from ccai.aspects.aspectscmd import AspectsCmd
 
 from ccai.protocols.ssh.sshagent import SshAgent
 from ccai.protocols.ssh.sshclient import AutoAddPolicy, RejectPolicy
@@ -168,21 +170,74 @@ class TestLegacyAlgorithmSetting(unittest.TestCase):
         return
 
 
-class TestJumpHostIsRefused(unittest.TestCase):
+class TestJumpHostIsHonoured(unittest.TestCase):
     """
-        MYT-381: a configured jump host was ignored and the connection went straight to the target.
+        MYT-381: a configured jump host was ignored and the connection went straight to the target.  Until W12 P1
+        that was prevented by refusing every jump with ConfigurationError; P1 implements jump hosts (closing the P0
+        expected failure test_openssh_forwarding.test_agent_with_a_jump_host), so a jump is now honoured: the
+        connection never goes straight to the target.
     """
 
-    def test_proxy_command_jump_is_a_configuration_error(self):
-        with self.assertRaisesRegex(ConfigurationError, "jump host"):
-            SshAgent(LOOPBACK, make_credential(), jump="ssh -W %h:%p bastion")
+    def test_proxy_command_jump_runs_the_connection_over_the_command(self):
+        agent = SshAgent(LOOPBACK, make_credential(), jump="ssh -W %h:%p bastion")
+
+        with patch('ccai.protocols.ssh.sshbase.SshClient') as mock_client_class, \
+                patch('ccai.protocols.ssh.sshbase.SshProxyCommand') as mock_proxy_class:
+            agent._create_client()
+
+        mock_proxy_class.assert_called_once()
+        self.assertEqual(mock_proxy_class.call_args[0][0], "ssh -W %h:%p bastion")
+        _, connect_kwargs = mock_client_class.return_value.connect.call_args
+        self.assertIs(connect_kwargs["sock"], mock_proxy_class.return_value)
         return
 
-    def test_jump_params_are_a_configuration_error(self):
-        jump = SshJumpParams(host="bastion", credential=make_credential())
+    def test_jump_params_connect_through_the_jump_host_with_the_same_policy(self):
+        jump = SshJumpParams(host="127.0.0.1", credential=make_credential(), port=2222)
+        session = SshSession(LOOPBACK, make_credential(), jump=jump, port=2200)
 
+        with patch('ccai.protocols.ssh.sshbase.SshClient') as mock_client_class, \
+                patch('ccai.protocols.ssh.sshbase.SshJumpedClient') as mock_jumped_class:
+            session._create_client()
+
+        jump_client = mock_client_class.return_value
+        policy = jump_client.set_missing_host_key_policy.call_args[0][0]
+        self.assertIsInstance(policy, RejectPolicy, "the jump host's key is verified like the target's")
+        _, jump_kwargs = jump_client.connect.call_args
+        self.assertEqual(jump_kwargs["port"], 2222)
+
+        jump_client.get_transport.return_value.open_channel.assert_called_once()
+        open_args, _ = jump_client.get_transport.return_value.open_channel.call_args
+        self.assertEqual(open_args[:2], ("direct-tcpip", (LOOPBACK, 2200)))
+
+        mock_jumped_class.assert_called_once_with(jump_client)
+        target = mock_jumped_class.return_value
+        target_policy = target.set_missing_host_key_policy.call_args[0][0]
+        self.assertIsInstance(target_policy, RejectPolicy)
+        _, target_kwargs = target.connect.call_args
+        self.assertIs(target_kwargs["sock"], jump_client.get_transport.return_value.open_channel.return_value)
+        return
+
+    def test_failed_channel_open_closes_the_jump_client(self):
+        jump = SshJumpParams(host="127.0.0.1", credential=make_credential())
+        agent = SshAgent(LOOPBACK, make_credential(), jump=jump,
+                         aspects=AspectsCmd(connection_timeout=1, allowed_connection_exceptions=()))
+
+        with patch('ccai.protocols.ssh.sshbase.SshClient') as mock_client_class:
+            jump_client = mock_client_class.return_value
+            jump_client.get_transport.return_value.open_channel.side_effect = ConnectionError("refused")
+            with self.assertRaises(ConnectionError):
+                agent._create_client()
+
+        jump_client.close.assert_called()
+        return
+
+    def test_an_unusable_jump_is_a_configuration_error(self):
+        with self.assertRaisesRegex(ConfigurationError, "jump"):
+            SshAgent(LOOPBACK, make_credential(), jump=42)
+        with self.assertRaisesRegex(ConfigurationError, "ProxyCommand"):
+            SshAgent(LOOPBACK, make_credential(), jump="   ")
         with self.assertRaisesRegex(ConfigurationError, "jump host"):
-            SshSession(LOOPBACK, make_credential(), jump=jump)
+            SshSession(LOOPBACK, make_credential(), jump=SshJumpParams(host="bastion", credential=None))
         return
 
     def test_no_jump_host_is_accepted(self):
@@ -224,8 +279,9 @@ class TestOutputDecodeErrors(unittest.TestCase):
 class ScriptedShellChannel:
     """
         Stands in for the interactive :class:`SshChannel` during session initialization.  Each ``recv`` returns
-        the next scripted item: bytes of shell output, ``b""`` for a read timeout, or ``CLOSED`` for the shell
-        closing the channel.
+        the next scripted item: bytes of shell output, ``b""`` for a read timeout, ``CLOSED`` for the shell
+        closing the channel, or a callable that is given the lines sent so far and returns the shell's output
+        (W12 P1: the shell's answer to the start-up handshake carries its token).
     """
 
     CLOSED = object()
@@ -255,6 +311,8 @@ class ScriptedShellChannel:
             item = self.reads.pop(0)
             if item is ScriptedShellChannel.CLOSED:
                 self.closed = True
+            elif callable(item):
+                data = item(self.sent)
             else:
                 data = item
         return data
@@ -264,9 +322,19 @@ class ScriptedShellChannel:
         return
 
 
+def ready_answer(sent: list) -> bytes:
+    """
+        What a shell prints for the start-up handshake line (W12 P1): the evaluated marker, then the new prompt.
+    """
+    token = re.search(r'CCAI_READY_""([0-9a-f]+)', sent[-1]).group(1)
+    rtnval = b"CCAI_READY_" + token.encode("ascii") + b"\r\n" + INTERACTIVE_PROMPT_BYTES
+    return rtnval
+
+
 class TestInteractiveSessionInitialization(unittest.TestCase):
     """
-        MYT-572: the tty echo of 'export PS1=PROMPT%:%:%' is not the prompt.
+        MYT-572: the tty echo of 'export PS1=PROMPT%:%:%' is not the prompt.  W12 P1: the session is ready only once
+        the prompt follows the marker the shell evaluates; an earlier prompt or a quiet period proves nothing.
     """
 
     ECHO = b"export PS1=" + INTERACTIVE_PROMPT_BYTES + b"\r\n"
@@ -295,7 +363,7 @@ class TestInteractiveSessionInitialization(unittest.TestCase):
         channel = ScriptedShellChannel([
             b"Last login: today\r\n$ " + self.ECHO,
             b"",  # a read timeout while the shell is still starting
-            INTERACTIVE_PROMPT_BYTES,
+            ready_answer,
         ])
 
         session = self.enter_session(channel)
@@ -303,6 +371,46 @@ class TestInteractiveSessionInitialization(unittest.TestCase):
         self.assertEqual(channel.recv_calls, 3, "the echo and a read timeout must not end the initialization")
         self.assertIs(session._ssh_runner, channel)
         self.assertEqual(len(channel.sent), 1)
+        return
+
+    def test_a_prompt_before_the_marker_does_not_end_the_initialization(self):
+        # W12 P1 (macOS bash): the login shell's own prompt, quiet periods and the echo of the handshake line (which
+        # holds the prompt text and the unevaluated marker) all come before the shell is ready.
+        def handshake_echo(sent: list) -> bytes:
+            return sent[-1].replace("\n", "\r\n").encode("ascii")
+
+        channel = ScriptedShellChannel([
+            b"",
+            b"bash-3.2$ ",
+            b"",
+            INTERACTIVE_PROMPT_BYTES,
+            handshake_echo,
+            b"\x1b]7;file://host/Users/tester\x07",
+            ready_answer,
+            b"\x1b[?2004h",
+        ])
+
+        session = self.enter_session(channel)
+
+        self.assertEqual(channel.recv_calls, 7)
+        self.assertIs(session._ssh_runner, channel)
+        self.assertIn("unset PROMPT_COMMAND", channel.sent[0])
+        return
+
+    def test_a_marker_without_the_prompt_after_it_times_out(self):
+        channel = ScriptedShellChannel([ready_answer] + [b""] * 1000)
+        channel.reads[0] = lambda sent: ready_answer(sent)[:-len(INTERACTIVE_PROMPT_BYTES)]
+
+        session = SshSession(LOOPBACK, make_credential(), interactive=True, verify_host_keys=False,
+                             aspects=AspectsCmd(inactivity_timeout=0.2))
+        session._read_timeout = 0.01
+        mock_client = MagicMock()
+        mock_client.connection.open_channel.return_value = channel
+        session._create_client = MagicMock(return_value=mock_client)
+
+        with self.assertRaisesRegex(RuntimeError, "prompt not received"):
+            session.__enter__()
+        self.assertTrue(channel.closed)
         return
 
     def test_shell_that_closes_during_initialization_fails_the_session(self):

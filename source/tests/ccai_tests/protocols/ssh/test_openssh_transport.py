@@ -120,10 +120,9 @@ class TestOpenSshClientTransport(OpenSshTestCase):
         self.assertEqual(client.get_transport().session_id, session_id)
         return
 
-    @unittest.expectedFailure
     def test_client_keepalive(self):
         """
-            P1 keepalive: the client cannot send keepalives (no Transport.set_keepalive(); interop and paramiko
+            W12 P1 keepalive: Transport.set_keepalive() sends keepalive@openssh.com while idle (interop and paramiko
             callers use it to keep idle connections through NAT and firewalls).
         """
         client = self.connect()

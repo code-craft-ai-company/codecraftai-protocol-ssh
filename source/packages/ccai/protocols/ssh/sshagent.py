@@ -20,7 +20,7 @@ from ccai.protocols.ssh.sshclient import SshClient
 import socket
 import time
 
-from ccai.interop.aspects import  AspectsCmd, DEFAULT_CMD_ASPECTS
+from ccai.aspects.aspectscmd import  AspectsCmd, DEFAULT_CMD_ASPECTS
 from ccai.credentials.sshcredential import SshCredential
 
 from ccai.protocols.ssh.sshbase import SshBase
@@ -197,7 +197,8 @@ class SshAgent(SshBase):
         # If we get here, the timeout was reached
         raise TimeoutError(f"Host {self._host} did not come back online within {reboot_timeout} seconds after reboot")
 
-    def run_cmd(self, command: str, exp_status: Union[int, Sequence]=0, user: str = None, pty_params: dict = None, aspects: Optional[AspectsCmd] = None, ssh_client: Optional[SshClient]=None) -> Tuple[int, str, str]: # pylint: disable=arguments-differ
+    def run_cmd(self, command: str, exp_status: Union[int, Sequence]=0, user: str = None, pty_params: dict = None, aspects: Optional[AspectsCmd] = None, ssh_client: Optional[SshClient]=None,
+                *, stdin: Optional[str] = None) -> Tuple[int, str, str]: # pylint: disable=arguments-differ
         """
             Runs a command on the designated host using the specified parameters.
 
@@ -207,12 +208,31 @@ class SshAgent(SshBase):
             :param pty_params: The pty parameters to use to request a PTY when running the command.
             :param aspects: The run aspects to use when running the command.
             :param ssh_client: An optional connected SSHClient that should be for the operation.
+            :param stdin: Optional text written to the standard input of the command (UTF-8, exactly as given, so
+                          add the trailing newline a program such as ``sudo -S`` expects); the write side of the
+                          channel is then shut down so the command sees end-of-file.  Use it to pass a secret off
+                          the command line, for example ``run_cmd("sudo -S -p '' -v", stdin=password + "\\n")``.
+                          It is never logged or shown in an error.  It needs a command without a PTY.
 
             :returns: The status, stderr and stdout from the command that was run.
+
+            :raises SemanticError: When ``stdin`` is not a ``str`` or is given for a command that runs with a PTY
+                                   (``pty_params`` passed to the call or to the agent).
         """
         cleanup_client = False
 
         status, stdout, stderr = None, None, None
+
+        # Refuse an unusable stdin before a connection is made.
+        if stdin is not None:
+            effective_pty_params = pty_params if pty_params is not None else self._pty_params
+            self._check_stdin_usable(stdin, effective_pty_params)
+
+        # The stdin argument is only passed when it is given, so overrides of '_run_cmd' written before it
+        # existed keep working for every call that does not use it.
+        run_kwargs = {}
+        if stdin is not None:
+            run_kwargs["stdin"] = stdin
 
         try:
             if ssh_client is None:
@@ -221,7 +241,7 @@ class SshAgent(SshBase):
                 ssh_client = self._create_client(user)
                 cleanup_client = True
 
-            status, stdout, stderr = self._run_cmd(ssh_client, command, exp_status=exp_status, user=user, pty_params=pty_params, aspects=aspects)
+            status, stdout, stderr = self._run_cmd(ssh_client, command, exp_status=exp_status, user=user, pty_params=pty_params, aspects=aspects, **run_kwargs)
 
         finally:
             # If we created a client, clean it up

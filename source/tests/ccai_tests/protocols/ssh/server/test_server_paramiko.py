@@ -254,6 +254,18 @@ class TestParamikoExec(ParamikoTestCase):
         self.assertEqual(self.paramiko_exec(client, "echo alive"), (0, b"alive\n", b""))
         return
 
+    def test_client_alive_probes_are_answered(self):
+        # W12 P1: the server's client-alive probe; paramiko answers keepalive@openssh.com with REQUEST_FAILURE.
+        from ccai.protocols.ssh.server import SshServerAspects
+        server = self.start_server(aspects=SshServerAspects(client_alive_interval=0.2, client_alive_count_max=1))
+        client = self.connect_paramiko(server, password=PASSWORD)
+
+        time.sleep(1.2)
+
+        self.assertTrue(client.get_transport().is_active())
+        self.assertEqual(self.paramiko_exec(client, "echo alive"), (0, b"alive\n", b""))
+        return
+
 
 def paramiko_read_until(channel, marker: bytes, timeout: float = 20) -> bytes:
     data = bytearray()

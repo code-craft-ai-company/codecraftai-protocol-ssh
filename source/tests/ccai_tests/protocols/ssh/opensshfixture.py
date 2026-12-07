@@ -31,7 +31,7 @@ from typing import Callable, Dict, List, Optional, Sequence
 from unittest import mock
 
 from ccai.credentials.sshcredential import SshCredential
-from ccai.interop.aspects import AspectsCmd
+from ccai.aspects.aspectscmd import AspectsCmd
 
 from ccai.protocols.ssh.sshagent import SshAgent
 from ccai.protocols.ssh.sshclient import AutoAddPolicy, SshClient
