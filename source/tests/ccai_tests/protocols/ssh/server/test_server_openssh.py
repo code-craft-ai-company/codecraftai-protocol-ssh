@@ -12,9 +12,16 @@
 
     ``ssh`` runs as a bounded subprocess with an empty config file, generated keys and a known_hosts file in a
     private temporary directory; it never reads ~/.ssh.
+
+    W12 P1c (D66): the tests run on Windows too, with Win32-OpenSSH's ``ssh`` (SSH_ASKPASS is a ``.cmd`` wrapper
+    around this Python, no process groups).  The tests that need a POSIX shell on the server side, a local
+    pseudo-terminal or POSIX signals are skipped there, each with its reason.  Added: a key re-exchange started by
+    our server while OpenSSH's client sends and receives, and what ``ssh -v`` reports of the "none" method's list
+    and of our server's 'server-sig-algs'.
 """
 
 import os
+import re
 import select
 import shutil
 import signal
@@ -55,10 +62,18 @@ SSH_KEYGEN_PATH = find_openssh_tool("ssh-keygen", None)
 SFTP_PATH = shutil.which("sftp")
 SCP_PATH = shutil.which("scp")
 
+# Process groups keep a test's ssh from receiving the terminal's signals; Windows has none.
+NEW_SESSION = os.name != "nt"
+
+# For the tests that need what Windows does not have.
+POSIX_SHELL_ONLY = unittest.skipIf(os.name == "nt", "The server side runs POSIX shell syntax through /bin/sh.")
+POSIX_TTY_ONLY = unittest.skipIf(os.name == "nt", "Needs a local pseudo-terminal and POSIX signals (SIGWINCH).")
+
+# The environment variables a Windows program needs to start and to use the network.
+WINDOWS_ENVIRONMENT = ("SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "TEMP", "TMP")
+
 SKIP_REASON = None
-if os.name == "nt":
-    SKIP_REASON = "The OpenSSH client tests use POSIX process groups and an SSH_ASKPASS shell script."
-elif SSH_PATH is None:
+if SSH_PATH is None:
     SKIP_REASON = "The OpenSSH 'ssh' client is not installed."
 elif SSH_KEYGEN_PATH is None:
     SKIP_REASON = "OpenSSH 'ssh-keygen' is not installed."
@@ -101,6 +116,8 @@ class OpenSshClientTestCase(SshServerTestCase):
         self.runner.write_known_hosts(server)
         kwargs.setdefault("identity", self.user_key)
         rtnval = self.runner.run(server, command, **kwargs)
+        if os.name == "nt" and b"UNPROTECTED PRIVATE KEY FILE" in rtnval.stderr:
+            self.skipTest("Win32-OpenSSH refuses the test's key file permissions: {!r}".format(rtnval.stderr[-300:]))
         return rtnval
 
     def assert_ran(self, completed, status: int, stdout: bytes, stderr: bytes = b""):
@@ -255,6 +272,34 @@ class TestOpenSshAuthentication(OpenSshClientTestCase):
         self.assertEqual(completed.stdout, b"")
         return
 
+    def test_none_method_lists_the_methods_and_server_sig_algs(self):
+        # What 'ssh -v' reports of our server: the methods after its "none" request (RFC 4252 section 5.2) and the
+        # 'server-sig-algs' of our SSH_MSG_EXT_INFO (RFC 8308 section 3.1).
+        server = self.start_server()
+        completed = self.run_ssh(server, "exit 0", log_level="DEBUG1")
+        self.assertEqual(completed.returncode, 0, completed.stderr[-600:])
+        stderr = completed.stderr.decode("utf-8", errors="replace")
+
+        self.assertIn("Authentications that can continue: publickey,password,keyboard-interactive", stderr)
+        match = re.search(r"server-sig-algs=<([^>]*)>", stderr)
+        self.assertIsNotNone(match, stderr[-1500:])
+        algorithms = match.group(1).split(",")
+        self.assertIn("ssh-ed25519", algorithms)
+        self.assertIn("rsa-sha2-512", algorithms)
+        self.assertIn("rsa-sha2-256", algorithms)
+        self.assertIn("ecdsa-sha2-nistp256", algorithms)
+        # SHA-1 RSA signatures are not accepted without the legacy opt-in (D38).
+        self.assertNotIn("ssh-rsa", algorithms)
+        return
+
+    def test_none_method_with_only_keyboard_interactive(self):
+        self.settings.allowed_auths = ["keyboard-interactive"]
+        server = self.start_server()
+        completed = self.run_ssh(server, "exit 0", log_level="DEBUG1")
+        self.assertEqual(completed.returncode, 255)
+        self.assertIn(b"Authentications that can continue: keyboard-interactive", completed.stderr)
+        return
+
     def test_banner_is_shown(self):
         self.settings.banner = "S1 test banner\r\n"
         server = self.start_server()
@@ -301,6 +346,26 @@ class TestOpenSshExec(OpenSshClientTestCase):
         completed = self.run_ssh(server, "big {}".format(size), options=["-o", "RekeyLimit=64K"])
         self.assertEqual(completed.returncode, 0, completed.stderr[-600:])
         self.assertEqual(completed.stdout, pattern_bytes(size))
+        return
+
+    def test_rekeying_initiated_by_our_server_during_output(self):
+        server = self.start_server()
+        size = 4 * 1024 * 1024
+        completed = self.run_ssh(server, "rekey-big {}".format(size), log_level="DEBUG1")
+        self.assertEqual(completed.returncode, 0, completed.stderr[-600:])
+        self.assertEqual(completed.stdout, pattern_bytes(size))
+        self.assertEqual(len(self.settings.calls_named("server-rekey")), 1)
+        # ssh logs every SSH_MSG_KEXINIT it receives: the first exchange and the one our server started.
+        self.assertGreaterEqual(completed.stderr.count(b"SSH2_MSG_KEXINIT received"), 2, completed.stderr[-1500:])
+        return
+
+    def test_rekeying_initiated_by_our_server_during_input(self):
+        server = self.start_server()
+        data = pattern_bytes(2 * 1024 * 1024, seed=6)
+        completed = self.run_ssh(server, "rekey-count-stdin", input_data=data, log_level="DEBUG1")
+        self.assertEqual(completed.returncode, 0, completed.stderr[-600:])
+        self.assertEqual(completed.stdout, "{}\n".format(len(data)).encode("ascii"))
+        self.assertGreaterEqual(completed.stderr.count(b"SSH2_MSG_KEXINIT received"), 2, completed.stderr[-1500:])
         return
 
     def test_rekeying_with_upload(self):
@@ -363,6 +428,8 @@ class OpenSshS2TestCase(OpenSshClientTestCase):
 
     def ssh_env(self):
         rtnval = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": self.workdir, "TERM": "xterm"}
+        if os.name == "nt":
+            rtnval.update({name: os.environ[name] for name in WINDOWS_ENVIRONMENT if name in os.environ})
         return rtnval
 
     def start_ssh(self, arguments) -> subprocess.Popen:
@@ -373,7 +440,7 @@ class OpenSshS2TestCase(OpenSshClientTestCase):
         stderr_file = open(stderr_path, "wb")
         self.track(stderr_file.close)
         process = subprocess.Popen(arguments, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                   stderr=stderr_file, env=self.ssh_env(), start_new_session=True)
+                                   stderr=stderr_file, env=self.ssh_env(), start_new_session=NEW_SESSION)
         process.stderr_path = stderr_path
         self.track(lambda: self.stop_process(process))
         return process
@@ -504,6 +571,7 @@ class TestOpenSshInteractive(OpenSshS2TestCase):
         The built-in process handler (real processes) driven by ssh.
     """
 
+    @POSIX_SHELL_ONLY
     def test_tty_shell_over_a_pipe(self):
         server = self.start_process_server()
         completed = self.run_ssh(server, "", options=["-tt"], input_data=b"stty size; echo MARK$((6*7)); exit 5\n")
@@ -513,12 +581,14 @@ class TestOpenSshInteractive(OpenSshS2TestCase):
         self.assertIn(b"0 0\r\n", completed.stdout)
         return
 
+    @POSIX_SHELL_ONLY
     def test_shell_without_a_tty(self):
         server = self.start_process_server()
         completed = self.run_ssh(server, "", input_data=b"echo no-tty; [ -t 0 ] || echo really; exit 2\n")
         self.assert_ran(completed, 2, b"no-tty\nreally\n", stderr=None)
         return
 
+    @POSIX_TTY_ONLY
     def test_exec_with_tty_terminal_size_and_window_change(self):
         server = self.start_process_server()
         local = LocalPty(40, 100)
@@ -552,6 +622,7 @@ class TestOpenSshInteractive(OpenSshS2TestCase):
         self.assertEqual(local.drain_until_exit(process), 7)
         return
 
+    @POSIX_TTY_ONLY
     def test_ctrl_c_through_the_tty_ends_the_command_with_exit_signal(self):
         server = self.start_process_server()
         local = LocalPty(24, 80)
@@ -572,6 +643,7 @@ class TestOpenSshInteractive(OpenSshS2TestCase):
         self.assertEqual(self.settings.calls_named("program-result")[0].signal_name, "INT")
         return
 
+    @POSIX_SHELL_ONLY
     def test_exit_signal_is_received(self):
         server = self.start_process_server()
         completed = self.run_ssh(server, "kill -TERM $$", options=["-v"], log_level="DEBUG")
@@ -579,6 +651,7 @@ class TestOpenSshInteractive(OpenSshS2TestCase):
         self.assertIn(b"rtype exit-signal", completed.stderr)
         return
 
+    @POSIX_SHELL_ONLY
     def test_set_env_is_allow_listed(self):
         server = self.start_process_server(environment_allowlist=("CCAI_TEST_*",))
         completed = self.run_ssh(server, 'printf "%s|%s" "$CCAI_TEST_VALUE" "${CCAI_OTHER-unset}"',
@@ -657,7 +730,7 @@ class TestOpenSshForwarding(OpenSshS2TestCase):
         self.assertEqual(self.settings.calls_named("tcpip-forward"), [("localhost", 0)])
         self.stop_process(process)
         self.wait_connection_threads_end(server)
-        self.assertTrue(port_is_closed(port))
+        self.assertTrue(wait_until(lambda: port_is_closed(port), 10))
         return
 
     def test_remote_forward_with_an_explicit_port(self):
@@ -703,7 +776,7 @@ class TestOpenSshForwarding(OpenSshS2TestCase):
         completed = subprocess.run([SSH_PATH, "-F", config_path, "-J", "{}@{}:{}".format(USERNAME, LOOPBACK, jump.port),
                                     "-p", str(target.port), LOOPBACK, "echo through-the-jump"],
                                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                   env=self.ssh_env(), timeout=60, check=False, start_new_session=True)
+                                   env=self.ssh_env(), timeout=60, check=False, start_new_session=NEW_SESSION)
         self.assert_ran(completed, 0, b"through-the-jump\n", stderr=None)
         self.assertEqual(self.settings.calls_named("direct-tcpip")[0][0], (LOOPBACK, target.port))
         return
@@ -782,7 +855,7 @@ class OpenSshSftpTestCase(OpenSshS2TestCase):
     def run_tool(self, arguments, timeout: float = 90) -> subprocess.CompletedProcess:
         rtnval = subprocess.run(arguments, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                 env=self.ssh_env(), cwd=self.local, timeout=timeout, check=False,
-                                start_new_session=True)
+                                start_new_session=NEW_SESSION)
         return rtnval
 
     def run_sftp(self, server, commands) -> subprocess.CompletedProcess:
@@ -986,6 +1059,7 @@ class TestOpenSshScp(OpenSshSftpTestCase):
         self.assert_outside_untouched()
         return
 
+    @POSIX_SHELL_ONLY
     def test_legacy_scp_through_the_process_handler(self):
         # scp -O runs "scp -t" / "scp -f" on the server through an exec request, which SshProcessHandler serves
         # with the server's own scp (as the server's OS user, unconfined).

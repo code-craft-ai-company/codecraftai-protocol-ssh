@@ -301,6 +301,9 @@ class SshTransport(threading.Thread):
         # Versions
         self.remote_version = None
         self.local_version = sshconstants.MSG_STR_VERSION
+        # The client role: the text of the server's SSH_MSG_USERAUTH_BANNER, recorded by SshAuthAgent; None if the
+        # server sent none.  See get_banner().
+        self.banner = None
         
         # State
         self.session_id = None
@@ -425,9 +428,17 @@ class SshTransport(threading.Thread):
         self._keepalive_thread = None
         self._keepalive_condition = threading.Condition(threading.Lock())
 
-    def connect(self):
+    def connect(self, banner_timeout: Optional[float] = None):
         """
-        Perform initial SSH handshake.
+            Performs the client role's start of the connection: sends our identification string, reads the
+            server's, sends our SSH_MSG_KEXINIT and starts the reader thread.
+
+            :param banner_timeout: The maximum number of seconds to wait for the server's identification string
+                                   (paramiko's ``banner_timeout``); ``None`` waits without limit.  The socket's
+                                   own timeout is restored afterwards.
+
+            :raises: TimeoutError if the identification string does not arrive in time; ConnectionError,
+                     ProtocolError as :meth:`_receive_version` raises them.
         """
         self.active = True
         
@@ -435,7 +446,10 @@ class SshTransport(threading.Thread):
         self._send_version()
         
         # 2. Receive Version String
-        self._receive_version()
+        if banner_timeout is None:
+            self._receive_version()
+        else:
+            self._receive_version_within(banner_timeout)
         
         # 3. Start Key Exchange (KEXINIT)
         # Sent before the reader thread starts, so the reader always finds our SSH_MSG_KEXINIT payload when
@@ -911,6 +925,34 @@ class SshTransport(threading.Thread):
     def _send_version(self):
         v_str = f"{self.local_version}\r\n".encode('utf-8')
         self.sock.sendall(v_str)
+
+    def _receive_version_within(self, banner_timeout: float):
+        """
+            Reads the server's identification string with the socket's timeout set to ``banner_timeout``, then
+            restores the timeout the socket had.
+
+            :raises: TimeoutError when the identification string does not arrive within ``banner_timeout``.
+        """
+        previous_timeout = self.sock.gettimeout()
+        self.sock.settimeout(banner_timeout)
+        try:
+            self._receive_version()
+        except socket.timeout as timeout_err:
+            self.active = False
+            err_msg = "The SSH server sent no identification string ('SSH-2.0-...') within {} seconds " \
+                      "(banner_timeout).".format(banner_timeout)
+            raise TimeoutError(err_msg) from timeout_err
+        finally:
+            self.sock.settimeout(previous_timeout)
+        return
+
+    def get_banner(self) -> Optional[str]:
+        """
+            :returns: The text of the server's SSH_MSG_USERAUTH_BANNER (RFC 4252 section 5.4), as
+                      ``paramiko.Transport.get_banner`` returns it, or ``None`` if the server sent none.
+        """
+        rtnval = self.banner
+        return rtnval
 
     def _receive_version(self):
         """

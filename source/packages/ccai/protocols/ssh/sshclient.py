@@ -5,7 +5,7 @@ import os
 import socket
 import logging
 
-from ccai.errors.exceptions import NotSupportedError, ProtocolError
+from ccai.errors.exceptions import NotSupportedError, ProtocolError, SemanticError
 
 from ccai.protocols.ssh.sshtransport import SshTransport
 from ccai.protocols.ssh.sshconnection import (
@@ -17,7 +17,7 @@ from ccai.protocols.ssh.sshconnection import (
 )
 from ccai.protocols.ssh.sshagentclient import SshAgentClient, SshAgentError
 from ccai.protocols.ssh.sshsftp import SshSFTPClient
-from ccai.protocols.ssh.sshauth import SshAuthAgent, SshAuthError
+from ccai.protocols.ssh.sshauth import SshAuthAgent, SshAuthError, SshPasswordKeyboardInteractiveHandler
 from ccai.protocols.ssh.sshhostkeys import (
     SshHostKeyError,
     SshHostKeys,
@@ -35,6 +35,13 @@ logger = logging.getLogger(__name__)
 # The private key files that are tried, in order, when 'look_for_keys' is set and nothing else authenticated.
 # Only the key types this client implements are listed (id_ecdsa since W12 P1, D60).
 DISCOVERABLE_KEY_FILENAMES = ("id_ed25519", "id_ecdsa", "id_rsa")
+
+# The seconds connect() waits for the key exchange, and for the server's identification string when no
+# 'banner_timeout' is given, unless 'auth_timeout' says otherwise.
+DEFAULT_KEX_TIMEOUT = 30
+
+AUTH_METHOD_PASSWORD = "password"
+AUTH_METHOD_KEYBOARD_INTERACTIVE = "keyboard-interactive"
 
 
 class AutoAddPolicy:
@@ -207,15 +214,19 @@ class SshClient:
                 compress=False, sock=None, gss_auth=False, gss_kex=False,
                 gss_deleg_creds=False, gss_host=None, banner_timeout=None,
                 auth_timeout=None, channel_timeout=None, disabled_algorithms=None,
-                passphrase=None, host_key_aliases=None, allow_legacy_algorithms=False):
+                passphrase=None, host_key_aliases=None, allow_legacy_algorithms=False,
+                keyboard_interactive_handler=None, password_fallback=True):
         """
             Connects to an SSH server and authenticates.
 
             Authentication is attempted in this order until one method succeeds: the private key ``pkey``, the
             private key files named by ``key_filename``, the keys of the ssh-agent at ``SSH_AUTH_SOCK`` when
-            ``allow_agent`` is True, the ``password``, and, when ``look_for_keys`` is set, the user's
-            ``~/.ssh/id_ed25519``, ``~/.ssh/id_ecdsa`` and ``~/.ssh/id_rsa``.  When none of these is given the
-            'none' method is tried.  GSS-API and compression are not implemented.
+            ``allow_agent`` is True, the ``password`` (falling back to keyboard-interactive, see
+            ``password_fallback``), keyboard-interactive with ``keyboard_interactive_handler``, and, when
+            ``look_for_keys`` is set, the user's ``~/.ssh/id_ed25519``, ``~/.ssh/id_ecdsa`` and ``~/.ssh/id_rsa``.
+            When none of these is given the 'none' method is tried.  GSS-API and compression are not implemented.
+            Keyboard-interactive answers only ever come from ``keyboard_interactive_handler`` or the ``password``;
+            nothing is ever asked on the console.
 
             :param hostname: The host to connect to; also the name the server's host key is looked up under.
             :param port: The port of the SSH service.
@@ -236,7 +247,8 @@ class SshClient:
             :param gss_kex: GSS-API key exchange is not implemented; True raises NotSupportedError.
             :param gss_deleg_creds: Not used.
             :param gss_host: Not used.
-            :param banner_timeout: Not used.
+            :param banner_timeout: The seconds to wait for the server's identification string ('SSH-2.0-...').
+                                   ``None`` uses the key exchange timeout (``auth_timeout``, else 30 seconds).
             :param auth_timeout: The seconds to wait for the key exchange and for each authentication answer.
             :param channel_timeout: The seconds to wait for the server to confirm a channel.
             :param disabled_algorithms: A dictionary of algorithm names that must not be used, by category:
@@ -251,12 +263,30 @@ class SshClient:
                                             nothing else is refused with a ProtocolError.  Pass ``True`` to offer
                                             them, after every SHA-2 algorithm, for an old server that cannot be
                                             upgraded.  ``disabled_algorithms`` still applies on top.
+            :param keyboard_interactive_handler: A callable ``handler(title, instructions, prompts)`` that answers
+                                                 keyboard-interactive rounds (RFC 4256; ``prompts`` is a list of
+                                                 ``(prompt, echo)``, it returns one ``str`` per prompt), the
+                                                 signature of paramiko's ``auth_interactive`` handler.  When given,
+                                                 keyboard-interactive is tried after the password.
+            :param password_fallback: If True (default, as paramiko's ``auth_password``), a ``password`` the server
+                                      refuses because it does not allow the "password" method is answered through
+                                      keyboard-interactive instead, when the server allows that: to a single prompt
+                                      that does not echo, and to nothing else (see
+                                      :class:`SshPasswordKeyboardInteractiveHandler`).  Not used when a
+                                      ``keyboard_interactive_handler`` is given.
 
             :raises: SshHostKeyError, SshAuthError, ConnectionError, TimeoutError, NotSupportedError
         """
         if gss_auth is True or gss_kex is True:
             err_msg = "GSS-API authentication and key exchange ('gss_auth', 'gss_kex') are not implemented by SshClient."
             raise NotSupportedError(err_msg)
+        if keyboard_interactive_handler is not None and not callable(keyboard_interactive_handler):
+            err_msg = "The 'keyboard_interactive_handler' must be a callable handler(title, instructions, prompts), " \
+                      "not a '{}'.".format(type(keyboard_interactive_handler).__name__)
+            raise SemanticError(err_msg)
+        if not isinstance(password_fallback, bool):
+            err_msg = "The 'password_fallback' must be True or False, not {!r}.".format(password_fallback)
+            raise SemanticError(err_msg)
 
         # 1. Create Socket if not provided
         if isinstance(sock, SshChannel):
@@ -287,11 +317,17 @@ class SshClient:
             self.transport.set_disabled_algorithms(disabled_algorithms)
         # Ask the server for a host key of a type that is already recorded for it, if any.
         self.transport.preferred_host_key_types = self._host_keys.key_types(host_key_names)
-        self.transport.connect()  # sends version + starts KEX
+        kex_timeout = auth_timeout if auth_timeout is not None else DEFAULT_KEX_TIMEOUT
+        version_timeout = banner_timeout if banner_timeout is not None else kex_timeout
+        try:
+            # Sends our identification string, reads the server's (bounded) and starts the key exchange.
+            self.transport.connect(banner_timeout=version_timeout)
+        except BaseException:
+            self.close()
+            raise
 
         # 3. Wait for key exchange to complete (both directions encrypted) before
         # sending any authentication traffic.
-        kex_timeout = auth_timeout if auth_timeout is not None else 30
         completed = self.transport.kex_complete.wait(timeout=kex_timeout)
         if self.transport.kex_error is not None:
             kex_error = self.transport.kex_error
@@ -316,7 +352,9 @@ class SshClient:
 
         try:
             self._authenticate(auth_agent, hostname, username, password, pkey, key_filename, passphrase,
-                               allow_agent, look_for_keys, auth_timeout)
+                               allow_agent, look_for_keys, auth_timeout,
+                               keyboard_interactive_handler=keyboard_interactive_handler,
+                               password_fallback=password_fallback)
         except BaseException:
             # SemanticError / ConfigurationError included: the connection is closed and the error propagates.
             self.close()
@@ -336,7 +374,8 @@ class SshClient:
         return
 
     def _authenticate(self, auth_agent, hostname, username, password, pkey, key_filename, passphrase,
-                      allow_agent, look_for_keys, agent_timeout=None):
+                      allow_agent, look_for_keys, agent_timeout=None, *, keyboard_interactive_handler=None,
+                      password_fallback=True):
         """
             Tries the authentication methods the caller supplied until one succeeds.
 
@@ -351,6 +390,9 @@ class SshClient:
                                 explicit keys.
             :param look_for_keys: If True, the user's default private key files are tried last.
             :param agent_timeout: The seconds each ssh-agent request may take, ``None`` for the default.
+            :param keyboard_interactive_handler: The caller's keyboard-interactive handler, or ``None``.
+            :param password_fallback: Whether a password the server refuses as a method is tried through
+                                      keyboard-interactive.
 
             :raises: SshAuthError when no method succeeded; errors loading an explicitly named key file
                      (OSError, ValueError, TypeError) are raised as they are.
@@ -388,14 +430,11 @@ class SshClient:
             if authenticated is True:
                 return
 
-        # 3. The password.
-        if password:
-            try:
-                auth_agent.authenticate_password(username, password)
-                return
-            except SshAuthError as auth_err:
-                # The server refused the password; discovered keys may still succeed.
-                attempts.append("password: {}".format(auth_err))
+        # 3. The password, and keyboard-interactive.
+        authenticated = self._authenticate_interactively(auth_agent, username, password, attempts,
+                                                         keyboard_interactive_handler, password_fallback)
+        if authenticated is True:
+            return
 
         # 4. The user's default key files.
         if look_for_keys is True:
@@ -430,7 +469,64 @@ class SshClient:
             err_msg_lines.append("NOTE: the keys of an ssh-agent were not tried; pass allow_agent=True to use the "
                                  "agent at SSH_AUTH_SOCK.")
         err_msg = os.linesep.join(err_msg_lines)
-        raise SshAuthError(err_msg)
+        # The methods the server said it allows (paramiko's BadAuthenticationType.allowed_types), from its last
+        # SSH_MSG_USERAUTH_FAILURE.
+        raise SshAuthError(err_msg, allowed_types=auth_agent.auth_methods)
+
+    @staticmethod
+    def _authenticate_interactively(auth_agent, username, password, attempts: list, keyboard_interactive_handler,
+                                    password_fallback: bool) -> bool:
+        """
+            Tries the password, then keyboard-interactive (RFC 4256) with the caller's handler, or, when there is
+            none, with the password as the answer to the server's password prompt if the server does not allow the
+            "password" method but allows keyboard-interactive (paramiko's ``auth_password`` fallback; OpenSSH's
+            servers with ``PasswordAuthentication no`` and PAM behind keyboard-interactive need it).  A refused
+            method is recorded in ``attempts``; no secret is ever part of a message.
+
+            :param auth_agent: The :class:`SshAuthAgent` of the connection.
+            :param username: The user to authenticate as.
+            :param password: The password, or ``None``.
+            :param attempts: The list of failed attempts, extended here.
+            :param keyboard_interactive_handler: The caller's handler, or ``None``.
+            :param password_fallback: Whether the password may be answered through keyboard-interactive.
+
+            :returns: True once a method succeeded.
+        """
+        authenticated = False
+        fallback_handler = None
+
+        if password:
+            known_methods = list(auth_agent.auth_methods)
+            if len(known_methods) > 0 and AUTH_METHOD_PASSWORD not in known_methods:
+                # An earlier failure already listed the methods the server allows, and "password" is not one: a
+                # request would only cost one of the server's authentication attempts.
+                attempts.append("password: not offered; the server allows {}".format(known_methods))
+                refused_as_method = True
+            else:
+                refused_as_method = False
+                try:
+                    auth_agent.authenticate_password(username, password)
+                    authenticated = True
+                except SshAuthError as auth_err:
+                    # The server refused the password; keyboard-interactive or discovered keys may still succeed.
+                    attempts.append("password: {}".format(auth_err))
+                    refused_as_method = len(auth_err.allowed_types) > 0 and \
+                        AUTH_METHOD_PASSWORD not in auth_err.allowed_types
+
+            if authenticated is False and password_fallback is True and keyboard_interactive_handler is None and \
+                    refused_as_method is True and AUTH_METHOD_KEYBOARD_INTERACTIVE in auth_agent.auth_methods:
+                fallback_handler = SshPasswordKeyboardInteractiveHandler(password)
+
+        handler = keyboard_interactive_handler if keyboard_interactive_handler is not None else fallback_handler
+        if authenticated is False and handler is not None:
+            label = "keyboard-interactive" if fallback_handler is None else "keyboard-interactive (password fallback)"
+            try:
+                auth_agent.authenticate_keyboard_interactive(username, handler)
+                authenticated = True
+            except SshAuthError as auth_err:
+                attempts.append("{}: {}".format(label, auth_err))
+
+        return authenticated
 
     @staticmethod
     def _authenticate_with_agent(auth_agent, username, attempts: list, agent_timeout) -> bool:

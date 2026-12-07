@@ -1,6 +1,6 @@
 [project]
 name = "codecraftai-protocol-ssh"
-version = "1.9.0"
+version = "1.10.0"
 description = "Code Craft AI - SSH Protocol"
 readme = "README.rst"
 license = "LicenseRef-CodeCraftAI-Source-Available"
@@ -27,7 +27,6 @@ Issues = "https://github.com/code-craft-ai-company/codecraftai-protocol-ssh/issu
 [dependency-groups]
 dev = [
     "codecraftai-testbase>=1.0.0,<2.0.0",
-    "paramiko>=4.0.0,<5.0.0",
 ]
 dbio = []
 

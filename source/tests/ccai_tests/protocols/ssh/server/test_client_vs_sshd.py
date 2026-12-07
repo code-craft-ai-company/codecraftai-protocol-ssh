@@ -50,7 +50,7 @@ class TestClientAgainstSshd(OpenSshTestCase):
 
     def test_each_kex_method_sshd_offers(self):
         # Distributions differ: Ubuntu's OpenSSH 10.2 offers no finite field DH group by default.  The DH groups
-        # are covered against our own server and the OpenSSH and paramiko clients.
+        # are covered against our own server and OpenSSH's client (test_server_openssh, test_openssh_algorithms).
         offered = sshd_kex_offer(self.server.port)
         methods = [kex for kex in SERVER_KEX_ALGORITHMS if kex in offered]
         self.assertGreaterEqual(len(methods), 4)

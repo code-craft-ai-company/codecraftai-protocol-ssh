@@ -4,7 +4,7 @@
     PTYs and interactive shells.
 
     Each test is written against the current client.  A test of something the client lacks is an expected failure
-    whose docstring names the P1 item that closes it (w12-paramiko-plan.md).
+    whose docstring names the P1 item that closes it (the W12 P1 plan).
 """
 import time
 import unittest
@@ -333,7 +333,7 @@ class TestOpenSshPtyAndShell(OpenSshTestCase):
         self.assertIn("MARK42", stdout)
         return
 
-    def test_paramiko_style_shell_channel(self):
+    def test_transport_style_shell_channel(self):
         """
             W12 P1 pty/shell: interop drives interactive sessions as transport.open_session(timeout=...),
             channel.get_pty(), channel.invoke_shell() and channel.sendall(); the client offers the same API.

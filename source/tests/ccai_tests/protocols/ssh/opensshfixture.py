@@ -5,8 +5,12 @@
 
     The server can only authenticate the user it runs as, so the tests log in as the current OS user, with
     public keys only.  Password and keyboard-interactive authentication need PAM or the shadow file, and so root;
-    they stay on the paramiko loopback tests (``test_loopback_endtoend.py``) until P4 replaces those with an
-    in-test server stub.
+    our client's password and keyboard-interactive requests are tested against our own server instead, byte for
+    byte against what OpenSSH's ``ssh`` sends (``server/test_client_userauth.py``).
+
+    The algorithms sshd offers (key exchange, host key, cipher, MAC) can be set per class or changed between tests
+    with :meth:`OpenSshServer.reconfigure`, which restarts sshd with the same keys, so the client can be tested
+    against an sshd that offers exactly one algorithm of each kind.
 
     Nothing listens on anything but ``127.0.0.1`` and nothing contacts the network.  When ``sshd`` is missing, on
     Windows without a working OpenSSH server, or when ``sshd`` does not start, the tests are skipped with the reason
@@ -56,11 +60,19 @@ KEY_TYPES = {
     "rsa": (("-t", "rsa", "-b", "3072"), "ssh-rsa"),
 }
 
+# Host key types generated only for a server that asks for them ('extra_host_keys'): the larger ECDSA curves.
+EXTRA_HOST_KEY_TYPES = {
+    "ecdsa384": (("-t", "ecdsa", "-b", "384"), "ecdsa-sha2-nistp384"),
+    "ecdsa521": (("-t", "ecdsa", "-b", "521"), "ecdsa-sha2-nistp521"),
+}
+
 # The host key signature algorithms sshd offers for each host key type.  "ssh-rsa" (SHA-1) is never offered.
 HOST_KEY_ALGORITHMS = {
     "ed25519": ("ssh-ed25519",),
     "ecdsa": ("ecdsa-sha2-nistp256",),
     "rsa": ("rsa-sha2-512", "rsa-sha2-256"),
+    "ecdsa384": ("ecdsa-sha2-nistp384",),
+    "ecdsa521": ("ecdsa-sha2-nistp521",),
 }
 
 # The client key signature algorithms sshd accepts.  "ssh-rsa" (SHA-1) is left out, so an RSA login proves that
@@ -393,16 +405,35 @@ class OpenSshServer:
         :param client_alive_interval: sshd's 'ClientAliveInterval' in seconds, or ``None`` for none.
         :param client_alive_count_max: sshd's 'ClientAliveCountMax'.
         :param log_level: sshd's 'LogLevel'.
+        :param extra_host_keys: Labels of EXTRA_HOST_KEY_TYPES to generate as further host keys.
+        :param host_key_algorithm_names: The exact 'HostKeyAlgorithms' names (for example ``["ssh-rsa"]``); when
+                                         given they replace the algorithms of ``host_key_algorithms``.
+        :param kex_algorithms: sshd's 'KexAlgorithms', or ``None`` for sshd's default.
+        :param ciphers: sshd's 'Ciphers', or ``None`` for sshd's default.
+        :param macs: sshd's 'MACs', or ``None`` for sshd's default.
+        :param banner: The text of sshd's 'Banner' (sent before authentication), or ``None`` for none.
     """
+
+    # The settings reconfigure() may change.
+    RECONFIGURABLE = ("host_key_algorithm_names", "kex_algorithms", "ciphers", "macs", "banner", "rekey_limit")
 
     def __init__(self, host_key_algorithms: Optional[Sequence[str]] = None, rekey_limit: Optional[str] = None,
                  client_alive_interval: Optional[int] = None, client_alive_count_max: int = 3,
-                 log_level: str = "VERBOSE"):
+                 log_level: str = "VERBOSE", extra_host_keys: Sequence[str] = (),
+                 host_key_algorithm_names: Optional[Sequence[str]] = None,
+                 kex_algorithms: Optional[Sequence[str]] = None, ciphers: Optional[Sequence[str]] = None,
+                 macs: Optional[Sequence[str]] = None, banner: Optional[str] = None):
         self.host_key_labels = tuple(host_key_algorithms) if host_key_algorithms is not None else tuple(KEY_TYPES)
         self.rekey_limit = rekey_limit
         self.client_alive_interval = client_alive_interval
         self.client_alive_count_max = client_alive_count_max
         self.log_level = log_level
+        self.extra_host_keys = tuple(extra_host_keys)
+        self.host_key_algorithm_names = host_key_algorithm_names
+        self.kex_algorithms = kex_algorithms
+        self.ciphers = ciphers
+        self.macs = macs
+        self.banner = banner
 
         self.username = current_username()
         self.home = current_home()
@@ -460,9 +491,9 @@ class OpenSshServer:
             Generates an unencrypted OpenSSH key pair with ssh-keygen.
 
             :param path: The private key file; the public key is written next to it with '.pub'.
-            :param label: The key type label ('ed25519', 'ecdsa', 'rsa').
+            :param label: The key type label ('ed25519', 'ecdsa', 'rsa', or one of EXTRA_HOST_KEY_TYPES).
         """
-        keygen_args, _ = KEY_TYPES[label]
+        keygen_args, _ = KEY_TYPES[label] if label in KEY_TYPES else EXTRA_HOST_KEY_TYPES[label]
         arguments = [self.keygen_path, "-q"] + list(keygen_args) + ["-N", "", "-C", "ccai-test-" + label, "-f", path]
         run_tool(arguments)
         return
@@ -542,6 +573,8 @@ class OpenSshServer:
             for label in KEY_TYPES:
                 self.generate_key(self.path("keys", "host_{}".format(label)), label)
                 self.generate_key(self.client_key_path(label), label)
+            for label in self.extra_host_keys:
+                self.generate_key(self.path("keys", "host_{}".format(label)), label)
 
             authorized_lines = []
             for label in KEY_TYPES:
@@ -554,26 +587,7 @@ class OpenSshServer:
             self.config_path = self.path("sshd_config")
             self.pid_path = self.path("sshd.pid")
 
-            last_error = None
-            for _ in range(3):
-                # The port is picked, released and handed to sshd; another process could take it in between, in
-                # which case sshd fails to bind and a new port is tried.
-                self.port = self._pick_free_port()
-                self._write_config()
-                self._check_config()
-                try:
-                    self._launch()
-                    last_error = None
-                    break
-                except OpenSshUnavailable as start_err:
-                    last_error = start_err
-                    address_in_use = "Address already in use" in self.read_log()
-                    self._stop_process()
-                    if address_in_use is False:
-                        break
-
-            if last_error is not None:
-                raise last_error
+            self._launch_on_a_free_port()
 
             if os.name == "nt":
                 self._check_posix_shell()
@@ -582,6 +596,69 @@ class OpenSshServer:
             self.stop()
             raise
         return
+
+    def _launch_on_a_free_port(self):
+        """
+            Writes the configuration for a free port, checks it and starts sshd, trying another port when the one
+            picked was taken in the meantime.
+
+            :raises: OpenSshUnavailable when sshd refuses the configuration or does not start.
+        """
+        last_error = None
+        for _ in range(3):
+            # The port is picked, released and handed to sshd; another process could take it in between, in which
+            # case sshd fails to bind and a new port is tried.
+            self.port = self._pick_free_port()
+            self._write_config()
+            self._check_config()
+            try:
+                self._launch()
+                last_error = None
+                break
+            except OpenSshUnavailable as start_err:
+                last_error = start_err
+                address_in_use = "Address already in use" in self.read_log()
+                self._stop_process()
+                if address_in_use is False:
+                    break
+
+        if last_error is not None:
+            raise last_error
+        return
+
+    def reconfigure(self, **settings):
+        """
+            Restarts sshd with changed settings (any of RECONFIGURABLE) and the same keys and files.  The port
+            changes; clients connect to ``port`` afterwards.  Connections still open to the old sshd keep running
+            until they end.
+
+            :param settings: The settings to change, as keyword arguments of the constructor.
+
+            :raises: OpenSshUnavailable when sshd refuses the new configuration or does not start; ValueError for a
+                     setting that cannot be changed.
+        """
+        unknown = sorted(set(settings) - set(self.RECONFIGURABLE))
+        if len(unknown) > 0:
+            raise ValueError("These settings cannot be changed by reconfigure(): {}".format(unknown))
+        with self._lock:
+            self._stop_process()
+            for name, value in settings.items():
+                setattr(self, name, value)
+            self._launch_on_a_free_port()
+        return
+
+    def offered_algorithms(self, query: str) -> List[str]:
+        """
+            :returns: The algorithms of a kind (``ssh -Q`` names: 'kex', 'HostKeyAlgorithms', 'cipher', 'mac') that
+                      this OpenSSH build implements, from the ``ssh`` next to sshd; empty if it cannot be asked.
+        """
+        ssh_path = find_openssh_tool("ssh", self.sshd_path)
+        rtnval = []
+        if ssh_path is not None:
+            completed = subprocess.run([ssh_path, "-Q", query], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                       stderr=subprocess.DEVNULL, timeout=20, check=False)
+            rtnval = completed.stdout.decode("ascii", errors="replace").split()
+        return rtnval
 
     @staticmethod
     def _pick_free_port() -> int:
@@ -602,12 +679,14 @@ class OpenSshServer:
             "ListenAddress {}:{}".format(LOOPBACK_ADDRESS, self.port),
             "AddressFamily inet",
         ]
-        for label in KEY_TYPES:
+        for label in tuple(KEY_TYPES) + self.extra_host_keys:
             lines.append("HostKey {}".format(self.path("keys", "host_{}".format(label))))
 
         host_key_algorithms = []
         for label in self.host_key_labels:
             host_key_algorithms.extend(HOST_KEY_ALGORITHMS[label])
+        if self.host_key_algorithm_names is not None:
+            host_key_algorithms = list(self.host_key_algorithm_names)
 
         accepted_option = "PubkeyAcceptedAlgorithms"
         if self.sshd_version < (8, 5):
@@ -656,6 +735,18 @@ class OpenSshServer:
 
         if self.rekey_limit is not None:
             lines.append("RekeyLimit {}".format(self.rekey_limit))
+
+        if self.kex_algorithms is not None:
+            lines.append("KexAlgorithms {}".format(",".join(self.kex_algorithms)))
+        if self.ciphers is not None:
+            lines.append("Ciphers {}".format(",".join(self.ciphers)))
+        if self.macs is not None:
+            lines.append("MACs {}".format(",".join(self.macs)))
+        if self.banner is not None:
+            banner_path = self.path("banner.txt")
+            with open(banner_path, "w", encoding="utf-8", newline="") as banner_file:
+                banner_file.write(self.banner)
+            lines.append("Banner {}".format(banner_path))
 
         if self.client_alive_interval is not None:
             lines.append("ClientAliveInterval {}".format(self.client_alive_interval))

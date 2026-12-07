@@ -203,7 +203,11 @@ class TestSFTPClientApi(unittest.TestCase):
         with self.assertRaisesRegex(SshSFTPError, "SFTP Error Code: 4") as raised:
             sftp.stat("/some/path")
 
-        self.assertNotIsInstance(raised.exception, OSError)
+        # D66 (user, 2026-12-07): every SFTP failure is an OSError, as paramiko's IOError is; the status code
+        # stays available.  Missing paths and refusals keep their specific types (the tests above).
+        self.assertIsInstance(raised.exception, OSError)
+        self.assertEqual(raised.exception.sftp_status, sshconstants.SSH_FX_FAILURE)
+        self.assertIsNone(raised.exception.errno)
         return
 
     def test_get_copies_the_remote_file_to_the_local_path(self):

@@ -98,7 +98,7 @@ class ParityTestCase(SshServerTestCase):
 
 class TestStdin(ParityTestCase):
 
-    def test_exec_command_returns_paramiko_files(self):
+    def test_exec_command_returns_stdin_stdout_stderr_files(self):
         client = self.connect_client(self.start_server())
 
         stdin, stdout, stderr = client.exec_command("cat", timeout=20)
@@ -188,7 +188,7 @@ class TestPtyAndShell(ParityTestCase):
         self.settings.allow_shell = True
         return
 
-    def test_paramiko_style_shell_channel(self):
+    def test_transport_style_shell_channel(self):
         client = self.connect_client(self.start_server())
         channel = client.get_transport().open_session(timeout=20)
         self.track(channel.close)
