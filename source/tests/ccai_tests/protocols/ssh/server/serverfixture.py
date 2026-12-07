@@ -42,6 +42,7 @@ from ccai.protocols.ssh.server import (
 from ccai_tests.protocols.ssh.opensshfixture import (
     THREAD_EXIT_GRACE,
     _bounded,
+    is_scope_monitor_timer,
     make_private_dir,
     wait_until,
 )
@@ -584,7 +585,10 @@ class SshServerTestCase(unittest.TestCase):
     def assert_no_threads_left(self, exclude: Sequence[threading.Thread] = ()):
         def leftovers():
             return [thread for thread in threading.enumerate()
-                    if thread not in self._threads_before and thread not in exclude and thread.is_alive()]
+                    if thread not in self._threads_before and thread not in exclude and thread.is_alive()
+                    # The process-wide ScopeMonitor timer is not the test's (see is_scope_monitor_timer); tests
+                    # that run commands through SshAgent/SshSession start it.
+                    and not is_scope_monitor_timer(thread)]
 
         wait_until(lambda: len(leftovers()) == 0, THREAD_EXIT_GRACE)
         remaining = leftovers()
