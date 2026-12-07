@@ -769,10 +769,13 @@ class TestOpenSshForwarding(OpenSshS2TestCase):
         config_path = os.path.join(self.workdir, "ssh_config_jump")
         with open(config_path, "w", encoding="ascii") as config_file:
             config_file.write("\n".join([
-                "Host {}".format(LOOPBACK), "  User {}".format(USERNAME), "  IdentityFile {}".format(self.user_key),
+                "Host {}".format(LOOPBACK), "  User {}".format(USERNAME), "  IdentityFile {}".format(str(self.user_key).replace("\\", "/")),
                 "  IdentitiesOnly yes", "  IdentityAgent none", "  BatchMode yes", "  StrictHostKeyChecking yes",
-                "  UserKnownHostsFile {}".format(known_hosts), "  GlobalKnownHostsFile {}".format(os.devnull),
+                "  UserKnownHostsFile {}".format(known_hosts.replace("\\", "/")), "  GlobalKnownHostsFile {}".format(os.devnull),
                 "  LogLevel ERROR", "  ControlMaster no", ""]))
+        # ssh treats a backslash in the command line it builds for the jump ("ssh -F <path> ...") as an escape, so
+        # a Windows path loses its separators; Windows OpenSSH accepts forward slashes.
+        config_path = config_path.replace("\\", "/")
         completed = subprocess.run([SSH_PATH, "-F", config_path, "-J", "{}@{}:{}".format(USERNAME, LOOPBACK, jump.port),
                                     "-p", str(target.port), LOOPBACK, "echo through-the-jump"],
                                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -907,25 +910,33 @@ class TestOpenSshSftp(OpenSshSftpTestCase):
         _write(os.path.join(self.local, "partial-local.bin"), remote_full[:50000])
         _write(os.path.join(self.root, "remote-full.bin"), remote_full)
         _write(os.path.join(self.root, "partial-remote.bin"), full[:70000])
-        group = os.getgid()
+        # Windows has no group ids, no POSIX modes beyond read-only, no statvfs, and symlinks need a privilege the
+        # runner's account lacks: those commands run on POSIX only.  The rest of the batch runs everywhere.
+        posix = os.name != "nt"
+        group = os.getgid() if posix else None
         server = self.start_server()
 
-        completed = self.run_sftp(server, [
+        commands = [
             "pwd", "cd /", "mkdir dir1", "cd dir1", "pwd", "put up.bin", "ls -l", "cd ..",
             "get dir1/up.bin down.bin",
             "reget remote-full.bin partial-local.bin",
             "reput full.bin partial-remote.bin",
             "rename dir1/up.bin dir1/renamed.bin",
-            "chmod 640 dir1/renamed.bin",
-            "chgrp {} dir1/renamed.bin".format(group),
-            "ln -s renamed.bin dir1/symbolic",
-            "ln dir1/renamed.bin dir1/hard.bin",
-            "ls -l dir1",
-            "df", "df -h",
-            "rm dir1/hard.bin",
-            "mkdir dir2", "rmdir dir2",
-            "cd ..", "pwd",
-        ])
+        ]
+        if posix:
+            commands += [
+                "chmod 640 dir1/renamed.bin",
+                "chgrp {} dir1/renamed.bin".format(group),
+                "ln -s renamed.bin dir1/symbolic",
+                "ln dir1/renamed.bin dir1/hard.bin",
+                "ls -l dir1",
+                "df", "df -h",
+                "rm dir1/hard.bin",
+            ]
+        else:
+            commands += ["ls -l dir1"]
+        commands += ["mkdir dir2", "rmdir dir2", "cd ..", "pwd"]
+        completed = self.run_sftp(server, commands)
 
         self.assert_completed(completed)
         output = completed.stdout.decode("utf-8", errors="replace")
@@ -933,18 +944,21 @@ class TestOpenSshSftp(OpenSshSftpTestCase):
         self.assertIn("Remote working directory: /dir1\n", output)
         self.assertEqual(output.count("Remote working directory: /\n"), 2, output)
         self.assertIn("renamed.bin", output)
-        self.assertIn("symbolic", output)
-        self.assertIn("Avail", output)
         self.assertEqual(_read(os.path.join(self.local, "down.bin")), upload)
         self.assertEqual(_read(os.path.join(self.local, "partial-local.bin")), remote_full)
         self.assertEqual(_read(os.path.join(self.root, "partial-remote.bin")), full)
         renamed = os.path.join(self.root, "dir1", "renamed.bin")
         self.assertEqual(_read(renamed), upload)
-        self.assertEqual(stat.S_IMODE(os.stat(renamed).st_mode), 0o640)
-        self.assertEqual(os.stat(renamed).st_gid, group)
-        self.assertEqual(os.stat(renamed).st_nlink, 1)
-        self.assertEqual(os.readlink(os.path.join(self.root, "dir1", "symbolic")), "renamed.bin")
-        self.assertEqual(sorted(os.listdir(os.path.join(self.root, "dir1"))), ["renamed.bin", "symbolic"])
+        if posix:
+            self.assertIn("symbolic", output)
+            self.assertIn("Avail", output)
+            self.assertEqual(stat.S_IMODE(os.stat(renamed).st_mode), 0o640)
+            self.assertEqual(os.stat(renamed).st_gid, group)
+            self.assertEqual(os.stat(renamed).st_nlink, 1)
+            self.assertEqual(os.readlink(os.path.join(self.root, "dir1", "symbolic")), "renamed.bin")
+            self.assertEqual(sorted(os.listdir(os.path.join(self.root, "dir1"))), ["renamed.bin", "symbolic"])
+        else:
+            self.assertEqual(sorted(os.listdir(os.path.join(self.root, "dir1"))), ["renamed.bin"])
         self.assertFalse(os.path.exists(os.path.join(self.root, "dir2")))
         return
 
