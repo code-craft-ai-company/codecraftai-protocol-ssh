@@ -1,5 +1,6 @@
 import socket
 import threading
+import time
 import logging
 import struct
 import os
@@ -200,6 +201,11 @@ KEX_WAIT_POLL_INTERVAL = 1.0
 # How long, in seconds, close() waits to put SSH_MSG_DISCONNECT on the wire and for the reader thread to exit.
 CLOSE_SEND_TIMEOUT = 2.0
 CLOSE_JOIN_TIMEOUT = 5.0
+# Server role: after its SSH_MSG_DISCONNECT the server stops sending and discards what the client still sends, for at
+# most this long and this many bytes, before closing.  Closing with unread data makes the TCP stack send a reset, and
+# a reset makes Windows discard data the client has not read yet, including the DISCONNECT and its reason.
+DISCONNECT_LINGER = 1.0
+MAX_DISCONNECT_DISCARD = 64 * 1024
 
 class SshNegotiationError(ProtocolError):
     """
@@ -548,6 +554,28 @@ class SshTransport(threading.Thread):
             handler()
         return
 
+    def _linger_after_disconnect(self):
+        """
+            Server role, after SSH_MSG_DISCONNECT: ends our sending side (the client sees the DISCONNECT, then the
+            end of the stream) and discards what the client still sends until it closes, for at most
+            DISCONNECT_LINGER seconds and MAX_DISCONNECT_DISCARD bytes, so the close that follows does not reset
+            the connection before the client has read the reason.
+        """
+        try:
+            self.sock.shutdown(socket.SHUT_WR)
+            self.sock.settimeout(DISCONNECT_LINGER)
+            deadline = time.monotonic() + DISCONNECT_LINGER
+            discarded = 0
+            while time.monotonic() < deadline and discarded < MAX_DISCONNECT_DISCARD:
+                chunk = self.sock.recv(4096)
+                if len(chunk) == 0:
+                    break
+                discarded += len(chunk)
+        except OSError as linger_err:
+            # The client closed or reset first, or did not close in time; the connection ends either way.
+            logger.debug("SSH server disconnect linger ended: %s", linger_err)
+        return
+
     def close(self, *, reason: int = sshconstants.SSH_DISCONNECT_BY_APPLICATION,
               description: str = "Closed by application"):
         """
@@ -565,6 +593,9 @@ class SshTransport(threading.Thread):
 
         if was_active is True:
             self._send_disconnect(reason, description)
+            if self.server_mode is True and threading.current_thread() is self:
+                # Only the reader thread itself may drain: no other thread is reading the socket then.
+                self._linger_after_disconnect()
 
         try:
             # Closing a socket does not interrupt a recv() that another thread is blocked in, and while that
