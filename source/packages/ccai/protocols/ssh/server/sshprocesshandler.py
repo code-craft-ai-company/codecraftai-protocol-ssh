@@ -69,18 +69,30 @@ TERMINAL_DRAIN_WAIT = 0.2
 # The bytes read from a program's output per channel write.
 OUTPUT_CHUNK_SIZE = 32 * 1024
 
-# Run in the child of a PTY session: makes the terminal the controlling terminal of a new session (so the line
-# discipline delivers ^C as SIGINT and the window size as SIGWINCH), then executes the program.  Python's
-# subprocess cannot do this without preexec_fn, which is unsafe in a threaded server.
-_LOGIN_TTY_PROGRAM = (
-    "import os, sys\n"
-    "if hasattr(os, 'login_tty'):\n"
-    "    os.login_tty(0)\n"
-    "else:\n"
-    "    import fcntl, termios\n"
-    "    os.setsid()\n"
-    "    fcntl.ioctl(0, termios.TIOCSCTTY, 0)\n"
-    "os.execv(sys.argv[1], sys.argv[2:])\n"
+# Runs in the child of every POSIX session, then executes the program (``sys.argv[2]`` with ``sys.argv[3:]``).
+# - Signal dispositions and the signal mask are reset to their defaults, as sshd does for its sessions: a signal
+#   the server process ignores (for example SIGINT when it was started with SIGINT ignored) would otherwise stay
+#   ignored across exec, and ^C or a client's "signal" request would do nothing.
+# - With ``sys.argv[1] == "tty"`` the terminal on fd 0 becomes the controlling terminal of a new session, so the line
+#   discipline delivers ^C as SIGINT and the window size as SIGWINCH.
+# Python's subprocess cannot do either without preexec_fn, which is unsafe in a threaded server.
+_CHILD_PROGRAM = (
+    "import os, signal, sys\n"
+    "for name in ('SIGINT', 'SIGQUIT', 'SIGTERM', 'SIGHUP', 'SIGTSTP', 'SIGTTIN', 'SIGTTOU', 'SIGPIPE', 'SIGCHLD',\n"
+    "             'SIGALRM', 'SIGUSR1', 'SIGUSR2', 'SIGWINCH', 'SIGXFSZ'):\n"
+    "    number = getattr(signal, name, None)\n"
+    "    if number is not None:\n"
+    "        signal.signal(number, signal.SIG_DFL)\n"
+    "if hasattr(signal, 'pthread_sigmask'):\n"
+    "    signal.pthread_sigmask(signal.SIG_SETMASK, [])\n"
+    "if sys.argv[1] == 'tty':\n"
+    "    if hasattr(os, 'login_tty'):\n"
+    "        os.login_tty(0)\n"
+    "    else:\n"
+    "        import fcntl, termios\n"
+    "        os.setsid()\n"
+    "        fcntl.ioctl(0, termios.TIOCSCTTY, 0)\n"
+    "os.execv(sys.argv[2], sys.argv[3:])\n"
 )
 
 # RFC 4254 section 8 opcodes and the termios attribute they set.  The constant names are the same in both.
@@ -674,8 +686,9 @@ class SshProcessHandler(SshServerHandler):
         if use_pty is True:
             rtnval = self._run_with_pty(channel, argv, env, cwd)
         else:
-            process = subprocess.Popen(argv, executable=self.shell, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                       stderr=subprocess.PIPE, env=env, cwd=cwd, start_new_session=True)
+            wrapper = [sys.executable, "-I", "-c", _CHILD_PROGRAM, "pipe", self.shell] + argv
+            process = subprocess.Popen(wrapper, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                       env=env, cwd=cwd, start_new_session=True)
             session = _ProcessSession(self, channel, process, None)
             rtnval = self._serve_pipes(session)
         return rtnval
@@ -721,7 +734,7 @@ class SshProcessHandler(SshServerHandler):
             except termios.error as modes_err:
                 # The modes are advice from the client's terminal; the session works without them.
                 logger.debug("Could not apply the terminal modes of channel %s: %s", channel.local_id, modes_err)
-            wrapper = [sys.executable, "-I", "-c", _LOGIN_TTY_PROGRAM, self.shell] + argv
+            wrapper = [sys.executable, "-I", "-c", _CHILD_PROGRAM, "tty", self.shell] + argv
             process = subprocess.Popen(wrapper, stdin=slave_fd, stdout=slave_fd, stderr=slave_fd, env=env, cwd=cwd,
                                        close_fds=True)
         except BaseException:

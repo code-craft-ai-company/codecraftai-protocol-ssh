@@ -49,6 +49,39 @@ def read_until_pattern(channel, pattern: bytes, timeout: float = 20):
         data.extend(channel.recv(65536, timeout=1.0))
 
 
+def check_ctrl_c_interrupts_the_foreground_program(testcase: "ProcessTestCase"):
+    """
+        Runs 'sleep 30' in an interactive PTY shell, types ^C, and checks the shell answers the next line well within
+        the 30 seconds.
+    """
+    server = testcase.start_process_server()
+    client = testcase.connect_client(server)
+    channel = client.invoke_shell(term="xterm", width=80, height=24)
+    testcase.track(channel.close)
+    channel.send("echo SLEEPING$((1+1)); sleep 30\n")
+    channel_read_until(channel, b"SLEEPING2")
+    started = time.monotonic()
+    # The terminal turns ^C into SIGINT for the foreground job and echoes it as "^C".
+    channel.send(b"\x03")
+    channel_read_until(channel, b"^C", timeout=20)
+    # The shell then reads the next line.  A line typed while the shell is still handling the interrupt may be
+    # discarded, so it is sent again until the shell answers; an answer within the deadline proves 'sleep 30' was
+    # interrupted.
+    answered = False
+    while not answered and time.monotonic() - started < 20:
+        channel.send("echo AFTER$((3+3))\n")
+        try:
+            channel_read_until(channel, b"AFTER6", timeout=2)
+            answered = True
+        except TimeoutError:
+            answered = False
+    testcase.assertTrue(answered, "the shell did not answer after ^C")
+    testcase.assertLess(time.monotonic() - started, 20)
+    channel.send("exit\n")
+    testcase.wait_exit(channel)
+    return
+
+
 class ProcessTestCase(SshServerTestCase):
 
     TEST_TIMEOUT = 90.0
@@ -236,31 +269,7 @@ class TestProcessHandlerPty(ProcessTestCase):
         return
 
     def test_ctrl_c_interrupts_the_foreground_program(self):
-        server = self.start_process_server()
-        client = self.connect_client(server)
-        channel = client.invoke_shell(term="xterm", width=80, height=24)
-        self.track(channel.close)
-        channel.send("echo SLEEPING$((1+1)); sleep 30\n")
-        channel_read_until(channel, b"SLEEPING2")
-        started = time.monotonic()
-        # The terminal turns ^C into SIGINT for the foreground job and echoes it as "^C".
-        channel.send(b"\x03")
-        channel_read_until(channel, b"^C", timeout=20)
-        # The shell then reads the next line.  A line typed while the shell is still handling the interrupt may
-        # be discarded (seen with macOS bash), so it is sent again until the shell answers; an answer within the
-        # deadline proves 'sleep 30' was interrupted.
-        answered = False
-        while not answered and time.monotonic() - started < 20:
-            channel.send("echo AFTER$((3+3))\n")
-            try:
-                channel_read_until(channel, b"AFTER6", timeout=2)
-                answered = True
-            except TimeoutError:
-                answered = False
-        self.assertTrue(answered, "the shell did not answer after ^C")
-        self.assertLess(time.monotonic() - started, 20)
-        channel.send("exit\n")
-        self.wait_exit(channel)
+        check_ctrl_c_interrupts_the_foreground_program(self)
         return
 
     def test_signal_request_with_a_pty_and_exit_signal(self):
@@ -311,3 +320,34 @@ class TestProcessHandlerPty(ProcessTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+@unittest.skipIf(os.name == "nt", POSIX_SKIP)
+class TestProcessHandlerResetsSignals(ProcessTestCase):
+    """
+        The server process ignores SIGINT, as it does when a CI runner or nohup starts it that way (seen on the
+        macos-latest runner).  An ignored signal survives exec, so the handler resets the signals of every session
+        it starts; otherwise ^C and "signal" requests would do nothing.  setUp runs on the main thread, where
+        signal handlers can be set; the test methods run in a worker thread.
+    """
+
+    def setUp(self):
+        previous = signal.signal(signal.SIGINT, signal.SIG_IGN)
+        self.addCleanup(signal.signal, signal.SIGINT, previous)
+        super().setUp()
+        return
+
+    def test_signal_request_reaches_a_program_without_a_pty(self):
+        server = self.start_process_server()
+        client = self.connect_client(server)
+        _, channel, _ = client.exec_command("echo ready; exec sleep 30")
+        channel_read_until(channel, b"ready")
+        channel.send_signal("INT")
+        self.wait_exit(channel)
+        self.assertEqual((channel.exit_signal, channel.recv_exit_status()), ("INT", -1))
+        return
+
+    @unittest.skipIf(not PTY_SUPPORTED, POSIX_SKIP)
+    def test_ctrl_c_reaches_the_foreground_program_of_a_pty_shell(self):
+        check_ctrl_c_interrupts_the_foreground_program(self)
+        return
