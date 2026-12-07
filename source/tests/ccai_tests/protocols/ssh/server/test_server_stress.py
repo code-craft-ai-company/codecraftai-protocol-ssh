@@ -18,6 +18,7 @@
 import os
 import socket
 import struct
+import sys
 import threading
 import time
 import traceback
@@ -56,6 +57,28 @@ SETTLE_TIMEOUT = 30.0
 # Errors a client sees when the server or the network drops it: on Windows WinError 10053/10054 are
 # ConnectionAbortedError / ConnectionResetError, both ConnectionError.
 DISCONNECT_ERRORS = (ConnectionError, EOFError, OSError, TimeoutError)
+
+
+def describe_stuck(server, baseline_threads) -> str:
+    """
+        What the server still holds and where its threads are, for a failure message: each remaining connection
+        and the stack of every thread that was not running at the baseline.
+    """
+    lines = []
+    for connection in list(server.connections):
+        transport = getattr(connection, "transport", None)
+        lines.append("connection {!r}: transport alive={} active={}".format(
+            connection, transport.is_alive() if transport is not None else None,
+            getattr(transport, "active", None)))
+    frames = sys._current_frames()
+    for thread in threading.enumerate():
+        if thread in baseline_threads or thread is threading.current_thread():
+            continue
+        frame = frames.get(thread.ident)
+        stack = "".join(traceback.format_stack(frame)[-6:]) if frame is not None else "  (no frame)\n"
+        lines.append("thread {}:\n{}".format(thread.name, stack))
+    rtnval = "\n".join(lines)
+    return rtnval
 
 
 def slots_for(workers: int) -> int:
@@ -140,8 +163,9 @@ class StressTestCase(SshServerTestCase):
             Waits for the server to have released every connection and for the threads and descriptors to return
             to ``baseline``, then fails naming what was left.
         """
-        self.assertTrue(wait_until(lambda: len(server.connections) == 0, SETTLE_TIMEOUT),
-                        "{}: the server still holds {} connections".format(what, len(server.connections)))
+        if not wait_until(lambda: len(server.connections) == 0, SETTLE_TIMEOUT):
+            self.fail("{}: the server still holds {} connections:\n{}".format(
+                what, len(server.connections), describe_stuck(server, baseline["threads"])))
 
         def extra_threads():
             return [thread for thread in threading.enumerate()
