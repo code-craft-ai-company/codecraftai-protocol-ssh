@@ -2,7 +2,8 @@
     W12 S1/S2 unit tests: ECDSA keys and public key blobs in sshkeys, server host key loading, the authorized_keys
     helper, the server configuration and aspects, and the default-deny handler.  S2: the session request parsers,
     the port forward bind policy, the connect failure reasons, signal name mapping and terminal modes applied to a
-    real pseudo-terminal.
+    real pseudo-terminal.  S3: the SFTP configuration, ATTRS encoding and decoding, path decoding, the errno to
+    status mapping and the long name format.
 """
 
 import base64
@@ -45,6 +46,15 @@ from ccai.protocols.ssh import sshconstants
 from ccai.protocols.ssh.server.sshauthorizedkeys import match_address_patterns
 from ccai.protocols.ssh.server.sshprocesshandler import apply_terminal_modes, ssh_signal_name, ssh_signal_number
 from ccai.protocols.ssh.server.sshserverforwarding import connect_failure_reason
+from ccai.protocols.ssh.server.sshsftphandler import SshSftpAttributes, format_longname, sftp_status_from_os_error
+from ccai.protocols.ssh.server.sshsftpserver import (
+    DEFAULT_SFTP_LIMITS,
+    SftpBadMessage,
+    decode_attributes,
+    decode_path,
+    encode_attributes,
+    encode_path,
+)
 from ccai.protocols.ssh.server.sshserversession import (
     parse_break_request,
     parse_env_request,
@@ -565,6 +575,96 @@ class TestProcessHandlerHelpers(unittest.TestCase):
         finally:
             os.close(master)
             os.close(slave)
+        return
+
+
+
+class TestSftpUnits(unittest.TestCase):
+
+    def test_sftp_config(self):
+        config = SshServerConfig()
+        self.assertEqual(config.sftp_limits, DEFAULT_SFTP_LIMITS)
+        self.assertEqual((config.sftp_max_handles, config.sftp_max_packet_length, config.sftp_max_read_length),
+                         (64, 256 * 1024, 255 * 1024))
+        config = SshServerConfig(sftp_max_handles=3, sftp_max_packet_length=100000, sftp_max_read_length=50000)
+        self.assertEqual((config.sftp_limits.max_handles, config.sftp_limits.max_packet_length,
+                          config.sftp_limits.max_read_length), (3, 100000, 50000))
+        self.assertIn("sftp_max_handles=3", repr(config))
+        for options in ({"sftp_max_handles": 0}, {"sftp_max_handles": "4"}, {"sftp_max_handles": 100001},
+                        {"sftp_max_packet_length": 33999}, {"sftp_max_packet_length": 16 * 1024 * 1024 + 1},
+                        {"sftp_max_read_length": 1023}, {"sftp_max_read_length": 256 * 1024},
+                        {"sftp_max_packet_length": 40000, "sftp_max_read_length": 39500}):
+            with self.subTest(options=options):
+                with self.assertRaises(SemanticError):
+                    SshServerConfig(**options)
+        return
+
+    def test_attributes_round_trip(self):
+        full = SshSftpAttributes(size=1 << 40, uid=1000, gid=100, permissions=0o100644, atime=1, mtime=2,
+                                 extended=[(b"name@example.com", b"value")])
+        for attributes in (SshSftpAttributes(), full, SshSftpAttributes(size=0), SshSftpAttributes(permissions=0)):
+            with self.subTest(attributes=attributes):
+                self.assertEqual(decode_attributes(SshPacket(payload=encode_attributes(attributes))), attributes)
+        self.assertEqual(encode_attributes(None), b"\x00\x00\x00\x00")
+        # uid without gid, atime without mtime: neither pair is sent.
+        self.assertEqual(encode_attributes(SshSftpAttributes(uid=1, atime=1)), b"\x00\x00\x00\x00")
+        # Undefined flag bits carry no data and are ignored.
+        self.assertEqual(decode_attributes(SshPacket(payload=struct.pack(">I", 0x00FF0000))), SshSftpAttributes())
+        return
+
+    def test_malformed_attributes(self):
+        for payload in (b"", b"\x00\x00", struct.pack(">I", 1) + b"\x00" * 7, struct.pack(">I", 4) + b"\x00\x00",
+                        struct.pack(">II", 0x80000000, 0xFFFFFFFF),
+                        struct.pack(">II", 0x80000000, 2) + struct.pack(">I", 0) * 3,
+                        struct.pack(">III", 0x80000000, 1, 100)):
+            with self.subTest(payload=payload):
+                with self.assertRaises(SftpBadMessage):
+                    decode_attributes(SshPacket(payload=payload))
+        return
+
+    def test_attributes_from_stat(self):
+        result = os.stat_result((0o100600, 1, 2, 1, 1000, 100, 42, 5.9, 6.9, 7.0))
+        self.assertEqual(SshSftpAttributes.from_stat(result),
+                         SshSftpAttributes(size=42, uid=1000, gid=100, permissions=0o100600, atime=5, mtime=6))
+        return
+
+    def test_paths(self):
+        self.assertEqual(decode_path("caf\u00e9".encode("utf-8")), "caf\u00e9")
+        self.assertEqual(encode_path(decode_path(b"raw-\xff")), b"raw-\xff")
+        with self.assertRaises(SftpBadMessage):
+            decode_path(b"a\x00b")
+        return
+
+    def test_status_from_os_error(self):
+        cases = ((errno.ENOENT, sshconstants.SSH_FX_NO_SUCH_FILE), (errno.ENOTDIR, sshconstants.SSH_FX_NO_SUCH_FILE),
+                 (errno.ELOOP, sshconstants.SSH_FX_NO_SUCH_FILE), (errno.EBADF, sshconstants.SSH_FX_NO_SUCH_FILE),
+                 (errno.EACCES, sshconstants.SSH_FX_PERMISSION_DENIED),
+                 (errno.EPERM, sshconstants.SSH_FX_PERMISSION_DENIED),
+                 (errno.ENAMETOOLONG, sshconstants.SSH_FX_BAD_MESSAGE), (errno.EINVAL, sshconstants.SSH_FX_BAD_MESSAGE),
+                 (errno.ENOSYS, sshconstants.SSH_FX_OP_UNSUPPORTED), (errno.EEXIST, sshconstants.SSH_FX_FAILURE),
+                 (errno.ENOSPC, sshconstants.SSH_FX_FAILURE))
+        for number, code in cases:
+            with self.subTest(errno=errno.errorcode[number]):
+                status = sftp_status_from_os_error(OSError(number, os.strerror(number), "/secret/name"))
+                self.assertEqual(status, (code, os.strerror(number)))
+                self.assertNotIn("secret", status[1])
+        self.assertEqual(sftp_status_from_os_error(OSError("no errno"))[0], sshconstants.SSH_FX_FAILURE)
+        return
+
+    def test_format_longname(self):
+        now = 1_800_000_000
+        recent = SshSftpAttributes(size=1234, uid=1000, gid=100, permissions=0o100644, mtime=now - 3600)
+        line = format_longname("file.txt", recent, links=2, owner="alice", group="staff", now=now)
+        fields = line.split()
+        self.assertEqual(fields[:5], ["-rw-r--r--", "2", "alice", "staff", "1234"])
+        self.assertRegex(line, r" \d\d:\d\d file\.txt$")
+        old = SshSftpAttributes(size=0, uid=7, gid=8, permissions=0o040755, mtime=now - 400 * 86400)
+        line = format_longname("dir", old, now=now)
+        self.assertTrue(line.startswith("drwxr-xr-x   1 7        8 "), line)
+        self.assertRegex(line, r"  20\d\d dir$")
+        special = SshSftpAttributes(permissions=0o120777 | 0o4000, mtime=now)
+        self.assertTrue(format_longname("l", special, now=now).startswith("lrwsrwxrwx"))
+        self.assertTrue(format_longname("n", SshSftpAttributes(), now=now).startswith("?---------"))
         return
 
 

@@ -2,10 +2,16 @@
     W12 S1/S2 matrix (c): paramiko's client against our SshServer.  Key exchange with every host key type, the three
     authentication methods, exec, EXT_INFO (server-sig-algs) and re-keying.  S2: invoke_shell, get_pty and
     resize_pty (with the Python handler and with the process handler), environment variables, direct-tcpip
-    channels (and a jump through one), and request_port_forward / accept / cancel_port_forward.
+    channels (and a jump through one), and request_port_forward / accept / cancel_port_forward.  S3: SFTPClient
+    against the confined root: open/read/write/seek, listdir_attr, stat/lstat, chmod, utime, truncate, rename,
+    posix_rename, remove, mkdir/rmdir, symlink/readlink, normalize, files larger than the window, escape
+    attempts and read-only mode.
 """
 
+import errno
+import os
 import socket
+import stat
 import time
 import unittest
 
@@ -421,6 +427,202 @@ class TestParamikoForwarding(ParamikoTestCase):
         client = self.connect_paramiko(server, password=PASSWORD)
         with self.assertRaises(paramiko.SSHException):
             client.get_transport().request_port_forward(LOOPBACK, 0)
+        return
+
+
+
+SFTP_SECRET = b"the secret outside the root\n"
+SYMLINK_SKIP = "Creating symbolic links on Windows needs a privilege the test runner does not have."
+
+
+def _read(path: str) -> bytes:
+    with open(path, "rb") as existing_file:
+        rtnval = existing_file.read()
+    return rtnval
+
+
+def _write(path: str, content: bytes):
+    with open(path, "wb") as new_file:
+        new_file.write(content)
+    return
+
+
+class TestParamikoSftp(ParamikoTestCase):
+
+    def setUp(self):
+        super().setUp()
+        self.base = self.private_dir()
+        self.root = os.path.join(self.base, "root")
+        self.outside = os.path.join(self.base, "outside")
+        os.mkdir(self.root)
+        os.mkdir(self.outside)
+        _write(os.path.join(self.outside, "secret.txt"), SFTP_SECRET)
+        self.settings.allow_subsystems = ("sftp",)
+        self.settings.sftp_root = self.root
+        return
+
+    def open_sftp(self, server=None):
+        client = self.connect_paramiko(server or self.start_server(), password=PASSWORD)
+        sftp = client.open_sftp()
+        self.track(sftp.close)
+        return sftp
+
+    def assert_outside_untouched(self):
+        self.assertEqual(sorted(os.listdir(self.outside)), ["secret.txt"])
+        self.assertEqual(_read(os.path.join(self.outside, "secret.txt")), SFTP_SECRET)
+        return
+
+    def test_open_read_write_seek(self):
+        sftp = self.open_sftp()
+        with sftp.open("/file.bin", "wb") as remote_file:
+            remote_file.write(b"0123456789")
+            remote_file.seek(20)
+            remote_file.write(b"end")
+        self.assertEqual(_read(os.path.join(self.root, "file.bin")), b"0123456789" + b"\x00" * 10 + b"end")
+        with sftp.open("/file.bin", "rb") as remote_file:
+            remote_file.seek(5)
+            self.assertEqual(remote_file.read(3), b"567")
+            self.assertEqual(remote_file.stat().st_size, 23)
+        with sftp.open("/file.bin", "ab") as remote_file:
+            remote_file.write(b"+")
+        with sftp.open("/file.bin", "r+b") as remote_file:
+            remote_file.seek(1)
+            remote_file.write(b"X")
+            remote_file.truncate(5)
+        self.assertEqual(_read(os.path.join(self.root, "file.bin")), b"0X234")
+        with self.assertRaises(IOError):
+            sftp.open("/file.bin", "xb")
+        return
+
+    def test_listdir_attr_stat_lstat_and_normalize(self):
+        for index in range(120):
+            _write(os.path.join(self.root, "f{:03d}".format(index)), b"x" * index)
+        os.mkdir(os.path.join(self.root, "sub"))
+        sftp = self.open_sftp()
+
+        entries = {entry.filename: entry for entry in sftp.listdir_attr("/")}
+        self.assertEqual(len(entries), 121)
+        self.assertEqual(entries["f042"].st_size, 42)
+        self.assertTrue(stat.S_ISDIR(entries["sub"].st_mode))
+        self.assertTrue(str(entries["f042"]).endswith(" f042"), str(entries["f042"]))
+        self.assertEqual(sftp.stat("/f007").st_size, 7)
+        self.assertTrue(stat.S_ISDIR(sftp.lstat("/sub").st_mode))
+        self.assertEqual(sftp.normalize("."), "/")
+        self.assertEqual(sftp.normalize("sub/../sub/."), "/sub")
+        sftp.chdir("/sub")
+        self.assertEqual(sftp.getcwd(), "/sub")
+        with self.assertRaises(FileNotFoundError):
+            sftp.stat("/missing")
+        return
+
+    def test_chmod_utime_and_truncate(self):
+        _write(os.path.join(self.root, "f"), b"z" * 100)
+        sftp = self.open_sftp()
+        when = int(time.time()) - 3 * 86400
+
+        # Truncating changes the modification time, so it goes first.
+        sftp.truncate("/f", 10)
+        sftp.utime("/f", (when, when))
+        local = os.stat(os.path.join(self.root, "f"))
+        self.assertEqual((int(local.st_mtime), local.st_size), (when, 10))
+        if os.name != "nt":
+            sftp.chmod("/f", 0o604)
+            self.assertEqual(stat.S_IMODE(os.stat(os.path.join(self.root, "f")).st_mode), 0o604)
+            sftp.chown("/f", local.st_uid, local.st_gid)
+        return
+
+    def test_rename_posix_rename_remove_mkdir_rmdir(self):
+        _write(os.path.join(self.root, "a"), b"a")
+        _write(os.path.join(self.root, "b"), b"b")
+        sftp = self.open_sftp()
+
+        sftp.mkdir("/dir", 0o755)
+        self.assertTrue(os.path.isdir(os.path.join(self.root, "dir")))
+        with self.assertRaises(IOError):
+            sftp.rename("/a", "/b")
+        sftp.rename("/a", "/dir/a")
+        sftp.posix_rename("/dir/a", "/b")
+        self.assertEqual(_read(os.path.join(self.root, "b")), b"a")
+        sftp.remove("/b")
+        sftp.rmdir("/dir")
+        self.assertEqual(os.listdir(self.root), [])
+        with self.assertRaises(FileNotFoundError):
+            sftp.remove("/b")
+        return
+
+    @unittest.skipIf(os.name == "nt", SYMLINK_SKIP)
+    def test_symlink_and_readlink(self):
+        _write(os.path.join(self.root, "target"), b"t")
+        sftp = self.open_sftp()
+
+        # paramiko's symlink(source, dest) sends OpenSSH's order (target, link).
+        sftp.symlink("target", "/link")
+        self.assertEqual(sftp.readlink("/link"), "target")
+        self.assertTrue(stat.S_ISLNK(sftp.lstat("/link").st_mode))
+        self.assertEqual(sftp.stat("/link").st_size, 1)
+        sftp.symlink(os.path.join(self.outside, "secret.txt"), "/escape")
+        self.assertTrue(os.path.realpath(os.path.join(self.root, "escape")).startswith(os.path.realpath(self.root)))
+        with self.assertRaises(FileNotFoundError):
+            sftp.open("/escape", "rb")
+        self.assert_outside_untouched()
+        return
+
+    def test_large_files_beyond_the_window(self):
+        content = pattern_bytes(6 * 1024 * 1024 + 3, seed=21)
+        local = os.path.join(self.base, "local.bin")
+        _write(local, content)
+        sftp = self.open_sftp()
+
+        sftp.put(local, "/large.bin")
+        self.assertEqual(_read(os.path.join(self.root, "large.bin")), content)
+        back = os.path.join(self.base, "back.bin")
+        sftp.get("/large.bin", back)
+        self.assertEqual(_read(back), content)
+        with sftp.open("/large.bin", "rb") as remote_file:
+            remote_file.prefetch()
+            self.assertEqual(remote_file.read(), content)
+        return
+
+    def test_cannot_leave_the_root(self):
+        _write(os.path.join(self.root, "mine"), b"mine")
+        sftp = self.open_sftp()
+
+        for path in ("../outside/secret.txt", "/../outside/secret.txt", "/" + "../" * 20 + "outside/secret.txt"):
+            with self.subTest(path=path):
+                with self.assertRaises(FileNotFoundError):
+                    sftp.open(path, "rb")
+                with self.assertRaises(FileNotFoundError):
+                    sftp.remove(path)
+        with self.assertRaises(FileNotFoundError):
+            sftp.rename("/mine", "../outside/mine")
+        with self.assertRaises(FileNotFoundError):
+            sftp.posix_rename("/mine", "../outside/secret.txt")
+        self.assertEqual(sftp.normalize("../.."), "/")
+        self.assert_outside_untouched()
+        return
+
+    def test_read_only_root(self):
+        self.settings.sftp_read_only = True
+        _write(os.path.join(self.root, "kept"), b"kept")
+        sftp = self.open_sftp()
+
+        with sftp.open("/kept", "rb") as remote_file:
+            self.assertEqual(remote_file.read(), b"kept")
+        for attempt in (lambda: sftp.open("/kept", "wb"), lambda: sftp.open("/new", "wb"),
+                        lambda: sftp.remove("/kept"), lambda: sftp.mkdir("/dir"),
+                        lambda: sftp.rename("/kept", "/moved"), lambda: sftp.posix_rename("/kept", "/moved"),
+                        lambda: sftp.utime("/kept", (1, 1)), lambda: sftp.symlink("kept", "/link")):
+            with self.assertRaises(PermissionError) as raised:
+                attempt()
+            self.assertEqual(raised.exception.errno, errno.EACCES)
+        self.assertEqual(os.listdir(self.root), ["kept"])
+        return
+
+    def test_subsystem_refused_by_default(self):
+        self.settings.allow_subsystems = ()
+        client = self.connect_paramiko(self.start_server(), password=PASSWORD)
+        with self.assertRaises(paramiko.SSHException):
+            client.open_sftp()
         return
 
 

@@ -140,7 +140,8 @@ class SshServerConnection:
                                          max_environment_variables=self.config.max_environment_variables,
                                          max_remote_forwards=self.config.max_remote_forwards,
                                          connect_timeout=self.aspects.connect_timeout,
-                                         channel_open_timeout=self.aspects.channel_open_timeout)
+                                         channel_open_timeout=self.aspects.channel_open_timeout,
+                                         sftp_limits=self.config.sftp_limits)
         self.connection_layer = layer
         self.transport.register_handler(layer.dispatch_message)
         self.transport.register_close_handler(layer.handle_transport_closed)

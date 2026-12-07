@@ -1,5 +1,5 @@
 """
-    Shared fixtures of the W12 S1/S2 server tests: cached host and user keys, a handler that answers exec and shell
+    Shared fixtures of the W12 S1/S2/S3 server tests: cached host and user keys, a handler that answers exec and shell
     requests in Python (no process is run, like the paramiko loopback tests) and makes the S2 decisions (PTY, env,
     signals, forwarding) as each test sets them, a bounded test case base class that checks for leftover threads,
     and helpers for our client, raw protocol peers and the OpenSSH ``ssh`` client.
@@ -27,6 +27,7 @@ from ccai.protocols.ssh.sshpacket import SshPacket
 from ccai.protocols.ssh.sshtransport import SshTransport
 from ccai.protocols.ssh.server import (
     SshAuthorizedKeys,
+    SshConfinedSftpHandler,
     SshAuthResult,
     SshExitSignal,
     SshKeyboardInteractiveQuery,
@@ -128,7 +129,29 @@ class HandlerSettings:
         self.allow_forward = False
         # None for the server's default bind policy, otherwise a callable(address) -> bind address or None.
         self.forward_bind_policy = None
+        # S3: the subsystems the handler accepts, and the SFTP filesystem: a callable(channel) -> SshSftpHandler,
+        # or a confined root directory (with sftp_read_only); neither leaves the server's deny-all default.
+        self.allow_subsystems = ()
+        self.sftp_handler_factory = None
+        self.sftp_root = None
+        self.sftp_read_only = False
+        # The SFTP handlers made, in order (tests inspect them after the session).
+        self.sftp_handlers = []
         return
+
+    def make_sftp_handler(self, channel, default):
+        """
+            :returns: The SFTP filesystem of a new session, as the settings say (``default()`` otherwise).
+        """
+        if self.sftp_handler_factory is not None:
+            handler = self.sftp_handler_factory(channel)
+        elif self.sftp_root is not None:
+            handler = SshConfinedSftpHandler(self.sftp_root, read_only=self.sftp_read_only)
+        else:
+            handler = default()
+        with self.calls_lock:
+            self.sftp_handlers.append(handler)
+        return handler
 
     def authorize(self, key):
         """
@@ -288,6 +311,17 @@ class FixtureHandler(SshServerHandler):
         self.settings.record("tcpip-forward", (address, port))
         return self.settings.allow_forward
 
+    # S3 decisions -------------------------------------------------------------------------------------------------
+
+    def check_channel_subsystem_request(self, channel, name):
+        self.settings.record("subsystem", name)
+        return name in self.settings.allow_subsystems
+
+    def create_sftp_handler(self, channel):
+        rtnval = self.settings.make_sftp_handler(channel, lambda: super(FixtureHandler, self).create_sftp_handler(
+            channel))
+        return rtnval
+
     def get_port_forward_bind_address(self, address):
         policy = self.settings.forward_bind_policy
         rtnval = policy(address) if policy is not None else super().get_port_forward_bind_address(address)
@@ -424,6 +458,15 @@ class FixtureProcessHandler(SshProcessHandler):
     def check_channel_direct_tcpip_request(self, channel, destination, originator):
         allowed = self.settings.allow_direct
         return allowed == "any" or tuple(destination) in [tuple(item) for item in allowed]
+
+    def check_channel_subsystem_request(self, channel, name):
+        self.settings.record("subsystem", name)
+        return name in self.settings.allow_subsystems
+
+    def create_sftp_handler(self, channel):
+        rtnval = self.settings.make_sftp_handler(
+            channel, lambda: super(FixtureProcessHandler, self).create_sftp_handler(channel))
+        return rtnval
 
     def run_exec_request(self, channel, command):
         # The result (exit status or SshExitSignal) is recorded as "program-result", for tests that cannot see

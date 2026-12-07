@@ -20,6 +20,15 @@ from ccai.bases.freezable import Freezable
 from ccai.errors.exceptions import SemanticError
 
 from ccai.protocols.ssh.sshconnection import MAX_CHANNEL_WINDOW_SIZE
+from ccai.protocols.ssh.server.sshsftpserver import (
+    DEFAULT_SFTP_MAX_HANDLES,
+    DEFAULT_SFTP_MAX_PACKET_LENGTH,
+    DEFAULT_SFTP_MAX_READ_LENGTH,
+    MAX_SFTP_PACKET_LENGTH,
+    MIN_SFTP_PACKET_LENGTH,
+    SFTP_REPLY_HEADROOM,
+    SshSftpLimits,
+)
 from ccai.protocols.ssh.sshtransport import ALGORITHM_CATEGORIES, MAX_PACKET_LENGTH
 
 # The defaults follow OpenSSH's sshd where it has an equivalent: MaxStartups (unauthenticated connections) 10,
@@ -88,6 +97,9 @@ class SshServerConfig(Freezable):
                  listen_backlog: int = DEFAULT_LISTEN_BACKLOG,
                  max_environment_variables: int = DEFAULT_MAX_ENVIRONMENT_VARIABLES,
                  max_remote_forwards: int = DEFAULT_MAX_REMOTE_FORWARDS,
+                 sftp_max_handles: int = DEFAULT_SFTP_MAX_HANDLES,
+                 sftp_max_packet_length: int = DEFAULT_SFTP_MAX_PACKET_LENGTH,
+                 sftp_max_read_length: int = DEFAULT_SFTP_MAX_READ_LENGTH,
                  allow_legacy_algorithms: bool = False,
                  disabled_algorithms: Optional[Mapping[str, Sequence[str]]] = None):
         """
@@ -104,6 +116,13 @@ class SshServerConfig(Freezable):
                                               are refused without asking the handler.
             :param max_remote_forwards: The most remote forwards ("tcpip-forward") one connection may have at
                                         once; further requests are refused.
+            :param sftp_max_handles: The most files and directories one SFTP session may have open; further
+                                     opens are answered with SSH_FX_FAILURE.
+            :param sftp_max_packet_length: The largest SFTP message accepted or sent (OpenSSH's 256 KiB by default;
+                                           at least the 34000 bytes draft-ietf-secsh-filexfer-02 requires).  A
+                                           longer request ends the SFTP session.
+            :param sftp_max_read_length: The most bytes one SFTP READ returns (a longer READ is answered short, as
+                                         OpenSSH does); at most ``sftp_max_packet_length`` - 1024.
             :param allow_legacy_algorithms: ``True`` to offer the legacy SHA-1 algorithms (diffie-hellman-
                                             group14-sha1, "ssh-rsa" host key and user key signatures, hmac-sha1)
                                             after every SHA-2 algorithm, for old clients.  Off by default (D2).
@@ -122,6 +141,11 @@ class SshServerConfig(Freezable):
         _check_int_range("listen_backlog", listen_backlog, 1, 65535)
         _check_int_range("max_environment_variables", max_environment_variables, 0, 10000)
         _check_int_range("max_remote_forwards", max_remote_forwards, 0, 10000)
+        _check_int_range("sftp_max_handles", sftp_max_handles, 1, 100000)
+        _check_int_range("sftp_max_packet_length", sftp_max_packet_length, MIN_SFTP_PACKET_LENGTH,
+                         MAX_SFTP_PACKET_LENGTH)
+        _check_int_range("sftp_max_read_length", sftp_max_read_length, 1024,
+                         sftp_max_packet_length - SFTP_REPLY_HEADROOM)
 
         if not isinstance(allow_legacy_algorithms, bool):
             raise SemanticError("SSH server setting 'allow_legacy_algorithms' must be True or False.")
@@ -145,6 +169,11 @@ class SshServerConfig(Freezable):
         self.listen_backlog = listen_backlog
         self.max_environment_variables = max_environment_variables
         self.max_remote_forwards = max_remote_forwards
+        self.sftp_max_handles = sftp_max_handles
+        self.sftp_max_packet_length = sftp_max_packet_length
+        self.sftp_max_read_length = sftp_max_read_length
+        self.sftp_limits = SshSftpLimits(max_handles=sftp_max_handles, max_packet_length=sftp_max_packet_length,
+                                         max_read_length=sftp_max_read_length)
         self.allow_legacy_algorithms = allow_legacy_algorithms
         self.disabled_algorithms = disabled
 
@@ -154,10 +183,11 @@ class SshServerConfig(Freezable):
     def __repr__(self) -> str:
         rtnval = ("SshServerConfig(max_connections={}, max_channels_per_connection={}, max_packet_size={}, "
                   "window_size={}, max_auth_attempts={}, max_environment_variables={}, max_remote_forwards={}, "
+                  "sftp_max_handles={}, sftp_max_packet_length={}, sftp_max_read_length={}, "
                   "allow_legacy_algorithms={})").format(
             self.max_connections, self.max_channels_per_connection, self.max_packet_size, self.window_size,
-            self.max_auth_attempts, self.max_environment_variables, self.max_remote_forwards,
-            self.allow_legacy_algorithms)
+            self.max_auth_attempts, self.max_environment_variables, self.max_remote_forwards, self.sftp_max_handles,
+            self.sftp_max_packet_length, self.sftp_max_read_length, self.allow_legacy_algorithms)
         return rtnval
 
 

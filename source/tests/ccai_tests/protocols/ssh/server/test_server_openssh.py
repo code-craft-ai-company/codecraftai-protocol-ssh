@@ -5,6 +5,10 @@
     S2: interactive shells with ``-tt`` and the built-in process handler, window changes (ssh under a local
     pseudo-terminal), ^C and exit signals, SetEnv, local forwards (``-L``, ``-N``), remote forwards (``-R``,
     including ``-R 0`` with an allocated port) and ``-J`` through our server as the jump host.
+    S3: ``sftp -b`` with every command the confined root supports (get, put, reget, reput, ls -l, mkdir, rmdir,
+    rm, rename, chmod, chgrp, ln, ln -s, df, cd/pwd), recursive transfers, read-only mode and escape attempts;
+    ``scp`` in its SFTP mode and ``scp -O`` (the legacy protocol, through SshProcessHandler), both directions,
+    recursive.
 
     ``ssh`` runs as a bounded subprocess with an empty config file, generated keys and a known_hosts file in a
     private temporary directory; it never reads ~/.ssh.
@@ -12,7 +16,9 @@
 
 import os
 import select
+import shutil
 import signal
+import stat
 import struct
 import subprocess
 import time
@@ -40,11 +46,14 @@ from ccai_tests.protocols.ssh.server.serverfixture import (
     port_is_closed,
     recv_exactly,
     ssh_query,
+    ssh_version,
 )
 from ccai.protocols.ssh.sshhostkeys import format_known_hosts_name
 
 SSH_PATH = find_ssh()
 SSH_KEYGEN_PATH = find_openssh_tool("ssh-keygen", None)
+SFTP_PATH = shutil.which("sftp")
+SCP_PATH = shutil.which("scp")
 
 SKIP_REASON = None
 if os.name == "nt":
@@ -688,6 +697,317 @@ class TestOpenSshForwarding(OpenSshS2TestCase):
                                    env=self.ssh_env(), timeout=60, check=False, start_new_session=True)
         self.assert_ran(completed, 0, b"through-the-jump\n", stderr=None)
         self.assertEqual(self.settings.calls_named("direct-tcpip")[0][0], (LOOPBACK, target.port))
+        return
+
+
+
+# --------------------------------------------------------------------------------------------------------------------
+# S3: sftp and scp
+
+SFTP_SECRET = b"the secret outside the root\n"
+
+
+def _write(path: str, content: bytes):
+    with open(path, "wb") as new_file:
+        new_file.write(content)
+    return
+
+
+def _read(path: str) -> bytes:
+    with open(path, "rb") as existing_file:
+        rtnval = existing_file.read()
+    return rtnval
+
+
+def _make_tree(base: str, seed: int) -> dict:
+    """
+        Creates a small directory tree (nested directories, an empty directory, files of several sizes).
+
+        :returns: {relative path: content} of its files.
+    """
+    files = {
+        "top.txt": b"top level\n",
+        os.path.join("sub", "middle.bin"): pattern_bytes(70000, seed=seed),
+        os.path.join("sub", "deeper", "leaf.bin"): pattern_bytes(1234, seed=seed + 1),
+        os.path.join("other", "empty.txt"): b"",
+    }
+    for relative, content in files.items():
+        os.makedirs(os.path.dirname(os.path.join(base, relative)) or base, exist_ok=True)
+        _write(os.path.join(base, relative), content)
+    os.makedirs(os.path.join(base, "sub", "void"), exist_ok=True)
+    return files
+
+
+@unittest.skipIf(SFTP_PATH is None or SCP_PATH is None, "The OpenSSH 'sftp' and 'scp' clients are not installed.")
+class OpenSshSftpTestCase(OpenSshS2TestCase):
+    """
+        A server whose handler accepts "sftp" with a confined root, and helpers for ``sftp`` and ``scp``.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.base = self.private_dir()
+        self.root = os.path.join(self.base, "root")
+        self.outside = os.path.join(self.base, "outside")
+        self.local = os.path.join(self.base, "local")
+        for path in (self.root, self.outside, self.local):
+            os.mkdir(path)
+        _write(os.path.join(self.outside, "secret.txt"), SFTP_SECRET)
+        self.settings.allow_subsystems = ("sftp",)
+        self.settings.sftp_root = self.root
+        return
+
+    def tool_options(self, server):
+        """
+            The options sftp and scp share: the fixture's ssh options, with -P for the port.
+        """
+        self.runner.write_known_hosts(server)
+        rtnval = ["-F", self.runner.config_path, "-P", str(server.port),
+                  "-o", "UserKnownHostsFile={}".format(self.runner.known_hosts_path),
+                  "-o", "GlobalKnownHostsFile={}".format(os.devnull), "-o", "StrictHostKeyChecking=yes",
+                  "-o", "LogLevel=ERROR", "-o", "ConnectTimeout=10", "-o", "BatchMode=yes",
+                  "-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none", "-o", "ControlMaster=no",
+                  "-i", self.user_key]
+        return rtnval
+
+    def run_tool(self, arguments, timeout: float = 90) -> subprocess.CompletedProcess:
+        rtnval = subprocess.run(arguments, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                env=self.ssh_env(), cwd=self.local, timeout=timeout, check=False,
+                                start_new_session=True)
+        return rtnval
+
+    def run_sftp(self, server, commands) -> subprocess.CompletedProcess:
+        """
+            Runs ``sftp -b`` with the commands (a line starting with "-" may fail without ending the batch); the
+            local directory is ``self.local``.
+        """
+        batch_path = os.path.join(self.base, "batch-{}".format(len(os.listdir(self.base))))
+        with open(batch_path, "w", encoding="utf-8") as batch_file:
+            batch_file.write("\n".join(commands) + "\n")
+        rtnval = self.run_tool([SFTP_PATH] + self.tool_options(server) +
+                               ["-b", batch_path, "{}@{}".format(USERNAME, LOOPBACK)])
+        return rtnval
+
+    def run_scp(self, server, arguments, legacy: bool = False) -> subprocess.CompletedProcess:
+        options = ["-O"] if legacy else []
+        rtnval = self.run_tool([SCP_PATH] + options + self.tool_options(server) + list(arguments))
+        return rtnval
+
+    def remote(self, path: str) -> str:
+        rtnval = "{}@{}:{}".format(USERNAME, LOOPBACK, path)
+        return rtnval
+
+    def assert_completed(self, completed, status: int = 0):
+        details = "status {} stdout {!r} stderr {!r}".format(completed.returncode, completed.stdout[-1500:],
+                                                            completed.stderr[-1500:])
+        self.assertEqual(completed.returncode, status, details)
+        return
+
+    def assert_tree(self, base: str, files: dict):
+        for relative, content in files.items():
+            self.assertEqual(_read(os.path.join(base, relative)), content, relative)
+        return
+
+    def assert_outside_untouched(self):
+        self.assertEqual(sorted(os.listdir(self.outside)), ["secret.txt"])
+        self.assertEqual(_read(os.path.join(self.outside, "secret.txt")), SFTP_SECRET)
+        return
+
+
+class TestOpenSshSftp(OpenSshSftpTestCase):
+
+    def test_batch_with_every_command(self):
+        upload = pattern_bytes(300000, seed=11)
+        full = pattern_bytes(200000, seed=12)
+        remote_full = pattern_bytes(150000, seed=13)
+        _write(os.path.join(self.local, "up.bin"), upload)
+        _write(os.path.join(self.local, "full.bin"), full)
+        _write(os.path.join(self.local, "partial-local.bin"), remote_full[:50000])
+        _write(os.path.join(self.root, "remote-full.bin"), remote_full)
+        _write(os.path.join(self.root, "partial-remote.bin"), full[:70000])
+        group = os.getgid()
+        server = self.start_server()
+
+        completed = self.run_sftp(server, [
+            "pwd", "cd /", "mkdir dir1", "cd dir1", "pwd", "put up.bin", "ls -l", "cd ..",
+            "get dir1/up.bin down.bin",
+            "reget remote-full.bin partial-local.bin",
+            "reput full.bin partial-remote.bin",
+            "rename dir1/up.bin dir1/renamed.bin",
+            "chmod 640 dir1/renamed.bin",
+            "chgrp {} dir1/renamed.bin".format(group),
+            "ln -s renamed.bin dir1/symbolic",
+            "ln dir1/renamed.bin dir1/hard.bin",
+            "ls -l dir1",
+            "df", "df -h",
+            "rm dir1/hard.bin",
+            "mkdir dir2", "rmdir dir2",
+            "cd ..", "pwd",
+        ])
+
+        self.assert_completed(completed)
+        output = completed.stdout.decode("utf-8", errors="replace")
+        self.assertIn("Remote working directory: /\n", output)
+        self.assertIn("Remote working directory: /dir1\n", output)
+        self.assertEqual(output.count("Remote working directory: /\n"), 2, output)
+        self.assertIn("renamed.bin", output)
+        self.assertIn("symbolic", output)
+        self.assertIn("Avail", output)
+        self.assertEqual(_read(os.path.join(self.local, "down.bin")), upload)
+        self.assertEqual(_read(os.path.join(self.local, "partial-local.bin")), remote_full)
+        self.assertEqual(_read(os.path.join(self.root, "partial-remote.bin")), full)
+        renamed = os.path.join(self.root, "dir1", "renamed.bin")
+        self.assertEqual(_read(renamed), upload)
+        self.assertEqual(stat.S_IMODE(os.stat(renamed).st_mode), 0o640)
+        self.assertEqual(os.stat(renamed).st_gid, group)
+        self.assertEqual(os.stat(renamed).st_nlink, 1)
+        self.assertEqual(os.readlink(os.path.join(self.root, "dir1", "symbolic")), "renamed.bin")
+        self.assertEqual(sorted(os.listdir(os.path.join(self.root, "dir1"))), ["renamed.bin", "symbolic"])
+        self.assertFalse(os.path.exists(os.path.join(self.root, "dir2")))
+        return
+
+    def test_recursive_put_and_get(self):
+        files = _make_tree(os.path.join(self.local, "tree"), seed=14)
+        server = self.start_server()
+
+        completed = self.run_sftp(server, ["put -r tree /uploaded", "get -r /uploaded copied", "ls -l /uploaded"])
+
+        self.assert_completed(completed)
+        self.assert_tree(os.path.join(self.root, "uploaded"), files)
+        self.assertTrue(os.path.isdir(os.path.join(self.root, "uploaded", "sub", "void")))
+        self.assert_tree(os.path.join(self.local, "copied"), files)
+        return
+
+    def test_cannot_leave_the_root(self):
+        _write(os.path.join(self.local, "up.bin"), b"planted")
+        os.symlink(self.outside, os.path.join(self.root, "escape"))
+        server = self.start_server()
+
+        completed = self.run_sftp(server, [
+            "cd ..", "pwd", "cd /../..", "pwd",
+            "-get ../outside/secret.txt stolen-1",
+            "-get /../outside/secret.txt stolen-2",
+            "-get {} stolen-3".format(os.path.join(self.outside, "secret.txt")),
+            "-get escape/secret.txt stolen-4",
+            "-put up.bin ../outside/planted",
+            "-put up.bin escape/planted",
+            "-rename escape ../outside/moved",
+            "-ln -s {} made-escape".format(os.path.join(self.outside, "secret.txt")),
+            "-get made-escape stolen-5",
+            "-chmod 000 escape/secret.txt",
+            "-rm escape/secret.txt",
+        ])
+
+        self.assert_completed(completed)
+        output = completed.stdout.decode("utf-8", errors="replace")
+        self.assertEqual(output.count("Remote working directory: /\n"), 2, output)
+        for index in range(1, 6):
+            stolen = os.path.join(self.local, "stolen-{}".format(index))
+            self.assertFalse(os.path.exists(stolen) and _read(stolen) == SFTP_SECRET, stolen)
+        made = os.path.join(self.root, "made-escape")
+        if os.path.lexists(made):
+            self.assertTrue(os.path.realpath(made).startswith(os.path.realpath(self.root)), os.readlink(made))
+        self.assert_outside_untouched()
+        self.assertEqual(stat.S_IMODE(os.stat(os.path.join(self.outside, "secret.txt")).st_mode) & 0o600, 0o600)
+        return
+
+    def test_read_only_root(self):
+        self.settings.sftp_read_only = True
+        _write(os.path.join(self.root, "kept.bin"), b"kept")
+        _write(os.path.join(self.local, "up.bin"), b"new")
+        server = self.start_server()
+
+        completed = self.run_sftp(server, ["get kept.bin copy.bin", "-put up.bin new.bin", "-put up.bin kept.bin",
+                                           "-mkdir made", "-rm kept.bin", "-rename kept.bin moved.bin",
+                                           "-chmod 600 kept.bin", "-ln -s kept.bin link"])
+
+        self.assert_completed(completed)
+        self.assertIn(b"Permission denied", completed.stderr)
+        self.assertEqual(_read(os.path.join(self.local, "copy.bin")), b"kept")
+        self.assertEqual(sorted(os.listdir(self.root)), ["kept.bin"])
+        self.assertEqual(_read(os.path.join(self.root, "kept.bin")), b"kept")
+        return
+
+    def test_subsystem_refused_by_default(self):
+        self.settings.allow_subsystems = ()
+        server = self.start_server()
+
+        completed = self.run_sftp(server, ["pwd"])
+
+        self.assertNotEqual(completed.returncode, 0)
+        self.assertEqual(self.settings.calls_named("subsystem"), ["sftp"])
+        return
+
+
+class TestOpenSshScp(OpenSshSftpTestCase):
+
+    def test_scp_sftp_mode_both_directions_recursive(self):
+        if ssh_version(SSH_PATH) < (9, 0):
+            self.skipTest("scp uses the SFTP protocol by default from OpenSSH 9.0.")
+        files = _make_tree(os.path.join(self.local, "tree"), seed=15)
+        single = pattern_bytes(2 * 1024 * 1024 + 17, seed=16)
+        _write(os.path.join(self.local, "single.bin"), single)
+        server = self.start_server()
+
+        self.assert_completed(self.run_scp(server, ["single.bin", self.remote("/single.bin")]))
+        self.assert_completed(self.run_scp(server, ["-r", "tree", self.remote("/uploaded")]))
+        self.assert_completed(self.run_scp(server, [self.remote("/single.bin"), "back.bin"]))
+        self.assert_completed(self.run_scp(server, ["-r", self.remote("/uploaded"), "downloaded"]))
+
+        self.assertEqual(_read(os.path.join(self.root, "single.bin")), single)
+        self.assertEqual(_read(os.path.join(self.local, "back.bin")), single)
+        self.assert_tree(os.path.join(self.root, "uploaded"), files)
+        self.assert_tree(os.path.join(self.local, "downloaded"), files)
+        # Every transfer went through the subsystem; no exec request was made.
+        self.assertEqual(self.settings.calls_named("exec"), [])
+        return
+
+    def test_scp_sftp_mode_cannot_leave_the_root(self):
+        if ssh_version(SSH_PATH) < (9, 0):
+            self.skipTest("scp uses the SFTP protocol by default from OpenSSH 9.0.")
+        _write(os.path.join(self.local, "up.bin"), b"planted")
+        server = self.start_server()
+
+        stolen = self.run_scp(server, [self.remote("../outside/secret.txt"), "stolen.txt"])
+        planted = self.run_scp(server, ["up.bin", self.remote("../outside/planted.txt")])
+
+        self.assertNotEqual(stolen.returncode, 0)
+        self.assertNotEqual(planted.returncode, 0)
+        self.assertFalse(os.path.exists(os.path.join(self.local, "stolen.txt")))
+        self.assert_outside_untouched()
+        return
+
+    def test_legacy_scp_through_the_process_handler(self):
+        # scp -O runs "scp -t" / "scp -f" on the server through an exec request, which SshProcessHandler serves
+        # with the server's own scp (as the server's OS user, unconfined).
+        files = _make_tree(os.path.join(self.local, "tree"), seed=17)
+        single = pattern_bytes(1024 * 1024 + 5, seed=18)
+        _write(os.path.join(self.local, "single.bin"), single)
+        target = os.path.join(self.base, "target")
+        os.mkdir(target)
+        server = self.start_process_server()
+
+        self.assert_completed(self.run_scp(server, ["single.bin", self.remote(target + "/single.bin")], legacy=True))
+        self.assert_completed(self.run_scp(server, ["-r", "tree", self.remote(target + "/uploaded")], legacy=True))
+        self.assert_completed(self.run_scp(server, [self.remote(target + "/single.bin"), "back.bin"], legacy=True))
+        self.assert_completed(self.run_scp(server, ["-r", self.remote(target + "/uploaded"), "downloaded"],
+                                           legacy=True))
+
+        self.assertEqual(_read(os.path.join(target, "single.bin")), single)
+        self.assertEqual(_read(os.path.join(self.local, "back.bin")), single)
+        self.assert_tree(os.path.join(target, "uploaded"), files)
+        self.assert_tree(os.path.join(self.local, "downloaded"), files)
+        return
+
+    def test_legacy_scp_refused_without_exec(self):
+        # The process handler with exec disabled: scp -O has no other way in.
+        _write(os.path.join(self.local, "single.bin"), b"x")
+        server = self.start_process_server(allow_exec=False)
+
+        completed = self.run_scp(server, ["single.bin", self.remote(self.base + "/refused.bin")], legacy=True)
+
+        self.assertNotEqual(completed.returncode, 0)
+        self.assertFalse(os.path.exists(os.path.join(self.base, "refused.bin")))
         return
 
 
