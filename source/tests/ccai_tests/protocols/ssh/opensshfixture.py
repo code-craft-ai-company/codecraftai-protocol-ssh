@@ -962,6 +962,20 @@ def bounded_by(seconds: float):
     return decorate
 
 
+def is_scope_monitor_timer(thread: threading.Thread) -> bool:
+    """
+        True for the timer of ccai.xmodules' process-wide ScopeMonitor.  SshBase.run_cmd enters a MonitoredScope,
+        and the monitor's daemon timer (an unnamed threading.Timer) ends at its next tick after the last scope
+        exits: up to SCOPE_MONITOR_INTERVAL (5 s) later, the same as THREAD_EXIT_GRACE, so on a slow runner it
+        outlived the grace period (seen on the macOS gate).  It is shared by the process, not started by the test's
+        clients, so it is not a leak of theirs.
+    """
+    function = getattr(thread, "function", None)
+    owner = getattr(function, "__self__", None)
+    rtnval = isinstance(thread, threading.Timer) and type(owner).__name__ == "ScopeMonitor"
+    return rtnval
+
+
 def _bounded(test_method):
     """
         Runs a test method in a worker thread, bounded by its timeout.  Afterwards the clients the test opened
@@ -1093,7 +1107,8 @@ class OpenSshTestCase(unittest.TestCase):
         """
         def leftovers():
             return [thread for thread in threading.enumerate()
-                    if thread not in self._threads_before and thread not in exclude and thread.is_alive()]
+                    if thread not in self._threads_before and thread not in exclude and thread.is_alive()
+                    and not is_scope_monitor_timer(thread)]
 
         wait_until(lambda: len(leftovers()) == 0, THREAD_EXIT_GRACE)
         remaining = leftovers()
