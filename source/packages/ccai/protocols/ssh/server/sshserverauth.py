@@ -183,7 +183,11 @@ class SshServerAuthenticator:
         service = packet.get_string().decode("ascii", errors="replace")
         self._check_end(packet, "SSH_MSG_SERVICE_REQUEST")
 
-        if service == SERVICE_USERAUTH and self.service_accepted is False:
+        # A client may ask for "ssh-userauth" again before it has authenticated: paramiko does so before every
+        # authentication attempt (its password to keyboard-interactive fallback, for one), and OpenSSH's server
+        # accepts it each time.  Asking again changes no state: the username, the attempt count and the auth
+        # timeout carry on.
+        if service == SERVICE_USERAUTH and self.authenticated is False:
             self.service_accepted = True
             reply = SshPacket(sshconstants.SSH_MSG_SERVICE_ACCEPT)
             reply.add_string(SERVICE_USERAUTH)

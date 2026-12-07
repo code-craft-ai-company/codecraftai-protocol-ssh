@@ -377,6 +377,34 @@ class TestAuthenticationNegative(ServerNegativeTestCase):
         self.assert_disconnected(peer, "SERVICE_NOT_AVAILABLE")
         return
 
+    def test_repeated_userauth_service_request_is_accepted_before_authentication(self):
+        # paramiko asks for "ssh-userauth" before each authentication attempt (for example its fallback from a
+        # refused password to keyboard-interactive); OpenSSH's server accepts every such request (found by interop's
+        # W12 P2 tests).  The attempt that follows a repeated request is still checked as usual.
+        server = self.start_server()
+        peer = self.connect_transport(server)
+        peer.request_userauth_service()
+        self.send_userauth(peer, "password", False, "wrong-password")
+        self.assertEqual(peer.next_message().payload[0], sshconstants.SSH_MSG_USERAUTH_FAILURE)
+        peer.request_userauth_service()
+        peer.request_userauth_service()
+        self.send_userauth(peer, "password", False, PASSWORD)
+        self.assertEqual(peer.next_message().payload[0], sshconstants.SSH_MSG_USERAUTH_SUCCESS)
+        self.assertTrue(peer.transport.is_active())
+        return
+
+    def test_repeated_service_request_keeps_the_attempt_limit(self):
+        # Asking for the service again does not reset the failed attempts.
+        server = self.start_server(config=SshServerConfig(max_auth_attempts=2))
+        peer = self.connect_transport(server)
+        peer.request_userauth_service()
+        self.send_userauth(peer, "password", False, "wrong-password")
+        self.assertEqual(peer.next_message().payload[0], sshconstants.SSH_MSG_USERAUTH_FAILURE)
+        peer.request_userauth_service()
+        self.send_userauth(peer, "password", False, "wrong-password")
+        self.assert_disconnected(peer, "NO_MORE_AUTH_METHODS_AVAILABLE")
+        return
+
     def test_userauth_before_the_service_request_disconnects(self):
         server = self.start_server()
         peer = self.connect_transport(server)
