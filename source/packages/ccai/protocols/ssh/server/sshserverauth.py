@@ -120,14 +120,27 @@ class SshServerAuthenticator:
         msg_id = packet.payload[0]
         packet._position = 1
 
+        if msg_id == sshconstants.SSH_MSG_UNIMPLEMENTED:
+            # Never answered (an answer could start an endless exchange with a peer that answers it too).
+            logger.debug("The SSH client answered a message with SSH_MSG_UNIMPLEMENTED.")
+            return
+
+        if self._keys_in_effect() is not True:
+            # Without strict key exchange the transport passes on messages that arrive before the first key
+            # exchange has finished, still in the clear.  Nothing of the authentication protocol may run then
+            # (a password would be checked before the session was encrypted); OpenSSH answers such messages with
+            # SSH_MSG_UNIMPLEMENTED, and so does this server.
+            logger.debug("Answering message %s before the first key exchange finished with SSH_MSG_UNIMPLEMENTED.",
+                         msg_id)
+            self.transport.send_unimplemented(packet)
+            return
+
         if msg_id == sshconstants.SSH_MSG_SERVICE_REQUEST:
             self._handle_service_request(packet)
         elif msg_id == sshconstants.SSH_MSG_USERAUTH_REQUEST:
             self._handle_userauth_request(packet)
         elif msg_id == sshconstants.SSH_MSG_USERAUTH_INFO_RESPONSE:
             self._handle_info_response(packet)
-        elif msg_id == sshconstants.SSH_MSG_UNIMPLEMENTED:
-            logger.debug("The SSH client answered a message with SSH_MSG_UNIMPLEMENTED.")
         else:
             # A message this side does not expect now: messages of the connection protocol before authentication,
             # server-to-client authentication messages, unassigned numbers.  OpenSSH answers them with
@@ -135,6 +148,15 @@ class SshServerAuthenticator:
             logger.debug("Answering unexpected message %s with SSH_MSG_UNIMPLEMENTED.", msg_id)
             self.transport.send_unimplemented(packet)
         return
+
+    def _keys_in_effect(self) -> bool:
+        """
+            :returns: True once the first key exchange has finished in both directions (the client's
+                      SSH_MSG_NEWKEYS arrived), so messages from the client are encrypted and authenticated.
+        """
+        transport = self.transport
+        rtnval = transport.session_id is not None and transport.kex_complete.is_set() and transport.kex_error is None
+        return rtnval
 
     @staticmethod
     def _check_end(packet: SshPacket, message_name: str):

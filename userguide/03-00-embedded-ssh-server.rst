@@ -28,7 +28,7 @@ Public API
 ``SshServerConfig(...)`` (frozen)
     ``max_connections`` (10; clients beyond it get ``SSH_DISCONNECT_TOO_MANY_CONNECTIONS``),
     ``max_channels_per_connection`` (10; ``SSH_OPEN_RESOURCE_SHORTAGE``), ``max_packet_size`` (32768),
-    ``window_size`` (2 MiB), ``max_auth_attempts`` (6), ``listen_backlog`` (16), ``max_environment_variables``
+    ``window_size`` (2 MiB), ``max_auth_attempts`` (6), ``listen_backlog`` (``socket.SOMAXCONN``), ``max_environment_variables``
     (128 ``env`` requests per session; later ones are refused without asking the handler), ``max_remote_forwards``
     (10 listeners per connection), ``allow_legacy_algorithms`` (``False``: the SHA-1 algorithms are offered only
     with this opt-in) and ``disabled_algorithms`` (``{"kex"|"keys"|"ciphers"|"macs"|"pubkeys": [names]}``).
@@ -201,6 +201,13 @@ Protocol
   the advertised maximum or beyond the window ends the connection.
 - Malformed messages end the connection with ``SSH_MSG_DISCONNECT``; unexpected ones are answered with
   ``SSH_MSG_UNIMPLEMENTED``.  Passwords, answers and keys are never logged.
+- Nothing reaches authentication before the first key exchange has finished: a ``SERVICE_REQUEST`` or
+  ``USERAUTH_REQUEST`` sent in the clear is answered with ``SSH_MSG_UNIMPLEMENTED`` and never shown to the
+  handler.  Packets with an empty payload or less than 4 bytes of padding end the connection (RFC 4253 section 6),
+  and the MAC is checked before the padding, so a corrupted packet is always a MAC error.
+- A failing ``accept()`` (a client that resets before it is accepted, or running out of file descriptors) does
+  not stop the server: it is logged, and when the process is out of descriptors the server waits briefly before it
+  accepts again.
 - SFTP is version 3 (draft-ietf-secsh-filexfer-02) with OpenSSH's behaviour where they differ: the server
   answers version 3 to any client version; SYMLINK takes the target first and the link second; RENAME refuses an
   existing target (posix-rename replaces it); REALPATH of ``""`` is ``"."``; READDIR does not list ``.`` and

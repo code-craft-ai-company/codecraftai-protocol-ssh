@@ -12,6 +12,7 @@ __copyright__ = "Copyright 2025, Code Craft AI LLC"
 __credits__ = []
 
 
+import errno
 import logging
 import os
 import selectors
@@ -50,6 +51,13 @@ MAX_REFUSING_THREADS = 8
 # How long a refused client has to read the reason and close; the refusing thread ends after it in any case.
 REFUSAL_LINGER = 2.0
 MAX_REFUSAL_DISCARD = 64 * 1024
+
+# The accept() errors that mean the process lacks resources (file descriptors, buffers, memory) rather than that
+# one client failed, and how long the accept loop waits before it tries again after one.
+ACCEPT_RESOURCE_ERRNOS = tuple(code for code in (getattr(errno, "EMFILE", None), getattr(errno, "ENFILE", None),
+                                                 getattr(errno, "ENOBUFS", None), getattr(errno, "ENOMEM", None))
+                               if code is not None)
+ACCEPT_RETRY_DELAY = 0.1
 
 
 class SshServer:
@@ -270,6 +278,9 @@ class SshServer:
         except (BlockingIOError, InterruptedError):
             # Another wake-up took the connection, or the call was interrupted: wait again.
             return
+        except OSError as accept_err:
+            self._accept_failed(accept_err)
+            return
 
         sock.setblocking(True)
         try:
@@ -302,7 +313,35 @@ class SshServer:
         with self._connections_lock:
             self._connections.append(connection)
         logger.info("SSH server accepted a connection from %s", remote_address[0])
-        connection.start()
+        try:
+            connection.start()
+        except RuntimeError as start_err:
+            # No thread can be started (a resource limit): this client is dropped and its slot freed; the server
+            # goes on accepting.
+            logger.error("The SSH server could not start serving %s: %s", remote_address[0], start_err)
+            connection.close(timeout=0)
+            with self._connections_lock:
+                if connection in self._connections:
+                    self._connections.remove(connection)
+        return
+
+    def _accept_failed(self, accept_err: OSError):
+        """
+            Handles a failed accept() without ending the accept loop.  A client that reset its connection before it
+            was accepted (ECONNABORTED, EPROTO on BSD and macOS) costs nothing.  When the process is out of file
+            descriptors or memory the pending connection stays queued and the listener stays readable, so the loop
+            waits ACCEPT_RETRY_DELAY before trying again instead of spinning.  Once close() has begun, the error
+            of the closed listener is expected.
+
+            :param accept_err: The error of accept().
+        """
+        if self._stopping.is_set():
+            return
+        if accept_err.errno in ACCEPT_RESOURCE_ERRNOS:
+            logger.error("The SSH server cannot accept connections for now: %s", accept_err)
+            self._stopping.wait(ACCEPT_RETRY_DELAY)
+        else:
+            logger.info("The SSH server could not accept a connection: %s", accept_err)
         return
 
     def _start_refusal(self, sock: socket.socket, remote_address: tuple):
