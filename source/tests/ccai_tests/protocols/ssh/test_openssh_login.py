@@ -4,11 +4,11 @@
     authentication.
 
     Each test is written against the current client.  A test of something the client lacks is an expected failure
-    whose docstring names the P1 item that closes it (w12-paramiko-plan.md).
+    whose docstring names the P1 item that closes it (the W12 P1 plan).
 
     Password and keyboard-interactive authentication are not tested here: an unprivileged sshd cannot check
-    passwords (that needs PAM or the shadow file, so root; decision D58).  They stay on the paramiko loopback tests
-    in ``test_loopback_endtoend.py`` until P4 replaces those with an in-test server stub.
+    passwords (that needs PAM or the shadow file, so root; decision D58).  They are tested against our own server,
+    byte for byte against what OpenSSH's ``ssh`` sends (``server/test_client_userauth.py``, W12 P1c).
 """
 import os
 import time

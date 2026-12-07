@@ -4,7 +4,7 @@
     a direct-tcpip channel of the sshd to the same sshd.  Every listener is on 127.0.0.1.
 
     Each test is written against the current client.  A test of something the client lacks is an expected failure
-    whose docstring names the P1 item that closes it (w12-paramiko-plan.md).
+    whose docstring names the P1 item that closes it (the W12 P1 plan).
 """
 import socket
 import sys

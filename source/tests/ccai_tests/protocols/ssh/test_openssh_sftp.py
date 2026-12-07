@@ -1,10 +1,11 @@
 """
     W12 P0: SFTP against a real OpenSSH server ('Subsystem sftp internal-sftp', see ``opensshfixture.py``): read,
-    write, list, stat, rename, remove, mkdir and attributes.  The server runs on this machine, so what the client
+    write, list, stat, rename, remove, mkdir and attributes.  W12 P1c: every other SshSFTPClient operation
+    (truncate, setstat, chown, posix_rename, unlink, listdir_attr, getcwd, from_transport) and the errors.  The server runs on this machine, so what the client
     wrote is checked by reading the files directly, and what it reads is created directly.
 
     Each test is written against the current client.  A test of something the client lacks is an expected failure
-    whose docstring names the P1 item that closes it (w12-paramiko-plan.md).
+    whose docstring names the P1 item that closes it (the W12 P1 plan).
 """
 import os
 import random
@@ -266,6 +267,122 @@ class TestOpenSshSftp(OpenSshTestCase):
         self.sftp.utime(self.remote("times"), (when, when))
 
         self.assertEqual(int(os.stat(self.remote("times")).st_mtime), when)
+        return
+
+    # ----------------------------------------------------------------------------------------------------------------
+    # W12 P1c (D66): the remaining SshSFTPClient operations, against OpenSSH's SFTP server
+
+    def test_truncate_shortens_and_extends(self):
+        self.make_file(self.remote("t"), b"z" * 100)
+
+        self.sftp.truncate(self.remote("t"), 10)
+        self.assertEqual(self.read_file(self.remote("t")), b"z" * 10)
+        self.sftp.truncate(self.remote("t"), 12)
+        self.assertEqual(self.read_file(self.remote("t")), b"z" * 10 + b"\x00\x00")
+        return
+
+    def test_setstat_with_size_and_times(self):
+        from ccai.protocols.ssh.sshsftp import SshSFTPAttributes
+        self.make_file(self.remote("s"), b"s" * 50)
+        when = int(time.time()) - 5 * 86400
+
+        self.sftp.setstat(self.remote("s"), SshSFTPAttributes(size=7, atime=when, mtime=when))
+
+        local = os.stat(self.remote("s"))
+        self.assertEqual((local.st_size, int(local.st_mtime), int(local.st_atime)), (7, when, when))
+        attributes = self.sftp.stat(self.remote("s"))
+        self.assertEqual((attributes.st_size, attributes.st_mtime, attributes.st_atime), (7, when, when))
+        return
+
+    def test_chown_to_the_owner(self):
+        self.make_file(self.remote("o"), b"o")
+        local = os.stat(self.remote("o"))
+
+        self.sftp.chown(self.remote("o"), local.st_uid, local.st_gid)
+
+        attributes = self.sftp.stat(self.remote("o"))
+        self.assertEqual((attributes.st_uid, attributes.st_gid), (local.st_uid, local.st_gid))
+        return
+
+    def test_chown_to_another_user_is_refused(self):
+        self.make_file(self.remote("o"), b"o")
+        if os.geteuid() == 0:
+            self.skipTest("root may give files away.")
+
+        with self.assertRaises(PermissionError):
+            self.sftp.chown(self.remote("o"), 0, 0)
+        return
+
+    def test_posix_rename_replaces_and_rename_does_not(self):
+        from ccai.protocols.ssh.sshsftp import SshSFTPError
+        self.make_file(self.remote("a"), b"a")
+        self.make_file(self.remote("b"), b"b")
+
+        with self.assertRaises(SshSFTPError):
+            self.sftp.rename(self.remote("a"), self.remote("b"))
+        self.assertEqual(self.read_file(self.remote("b")), b"b")
+
+        self.sftp.posix_rename(self.remote("a"), self.remote("b"))
+
+        self.assertEqual(self.read_file(self.remote("b")), b"a")
+        self.assertFalse(os.path.exists(self.remote("a")))
+        return
+
+    def test_unlink_and_missing_paths(self):
+        self.make_file(self.remote("u"), b"u")
+
+        self.sftp.unlink(self.remote("u"))
+
+        self.assertFalse(os.path.exists(self.remote("u")))
+        for attempt in (lambda: self.sftp.unlink(self.remote("u")), lambda: self.sftp.remove(self.remote("u")),
+                        lambda: self.sftp.rmdir(self.remote("u")), lambda: self.sftp.truncate(self.remote("u"), 0),
+                        lambda: self.sftp.rename(self.remote("u"), self.remote("v")),
+                        lambda: self.sftp.chdir(self.remote("u"))):
+            with self.assertRaises(FileNotFoundError):
+                attempt()
+        return
+
+    def test_permission_denied_is_a_permission_error(self):
+        self.make_file(self.remote("locked"), b"locked")
+        os.chmod(self.remote("locked"), 0)
+        self.addCleanup(os.chmod, self.remote("locked"), 0o600)
+        if os.geteuid() == 0:
+            self.skipTest("root reads any file.")
+
+        with self.assertRaises(PermissionError):
+            self.sftp.get(self.remote("locked"), os.path.join(self.local_dir, "copy"))
+        return
+
+    def test_listdir_attr_and_getcwd(self):
+        for index in range(5):
+            self.make_file(self.remote("f{}".format(index)), b"x" * index)
+        os.mkdir(self.remote("sub"))
+
+        entries = {entry.filename: entry for entry in self.sftp.listdir_attr(self.remote_dir)}
+
+        self.assertEqual(sorted(entries), ["f0", "f1", "f2", "f3", "f4", "sub"])
+        self.assertEqual(entries["f3"].st_size, 3)
+        self.assertTrue(stat.S_ISDIR(entries["sub"].st_mode))
+        # OpenSSH's long name is an 'ls -l' line ending in the name.
+        self.assertTrue(entries["f3"].longname.startswith("-"), entries["f3"].longname)
+        self.assertTrue(str(entries["f3"]).endswith(" f3"), str(entries["f3"]))
+        self.assertIsNone(self.sftp.getcwd())
+        self.sftp.chdir(self.remote_dir)
+        self.assertEqual(self.sftp.getcwd(), os.path.realpath(self.remote_dir))
+        self.assertEqual(sorted(self.sftp.listdir()), sorted(entries))
+        self.assertEqual(self.sftp.stat("f2").st_size, 2)
+        return
+
+    def test_from_transport(self):
+        from ccai.protocols.ssh.sshsftp import SshSFTPClient
+        self.make_file(self.remote("ft"), b"from-transport")
+
+        sftp = SshSFTPClient.from_transport(self.client.get_transport())
+        self.track(sftp.close)
+
+        self.assertEqual(sftp.stat(self.remote("ft")).st_size, 14)
+        sftp.close()
+        self.assertEqual(self.sftp.stat(self.remote("ft")).st_size, 14)
         return
 
 

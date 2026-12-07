@@ -1,6 +1,6 @@
 """
     Shared fixtures of the W12 S1/S2/S3 server tests: cached host and user keys, a handler that answers exec and shell
-    requests in Python (no process is run, like the paramiko loopback tests) and makes the S2 decisions (PTY, env,
+    requests in Python (no process is run) and makes the S2 decisions (PTY, env,
     signals, forwarding) as each test sets them, a bounded test case base class that checks for leftover threads,
     and helpers for our client, raw protocol peers and the OpenSSH ``ssh`` client.
 """
@@ -146,6 +146,9 @@ class HandlerSettings:
         self.banner = None
         self.password_change = False
         self.kbd_rounds = 1
+        # The keyboard-interactive prompts the handler sends and the answers it accepts.
+        self.kbd_prompts = list(KBD_PROMPTS)
+        self.kbd_answers = tuple(KBD_ANSWERS)
         self.allow_sessions = True
         # Every handler call, as (method name, details); secrets are not recorded.
         self.calls = []
@@ -232,6 +235,10 @@ class FixtureHandler(SshServerHandler):
         - ``exit-signal NAME``: ends as killed by signal NAME, with a core dump, a message and a language tag
         - ``wait-signal``: waits for a "signal" request (allowed by ``settings.allow_signals``), then ends as
           killed by it
+        - ``status-first N``: sends exit status 0 first, then N bytes of output 0.3 s later (the exit status can
+          overtake the output with a real server, MYT-153); the status is repeated when the command ends
+        - ``rekey-big N``: half of N bytes, then a key re-exchange started by the server, then the rest
+        - ``rekey-count-stdin``: reads 64 KiB of stdin, starts a key re-exchange, reads the rest; prints the count
 
         A shell (``settings.allow_shell``) reads lines (ended by LF or CR, as a terminal sends them) and answers
         the same commands, writing "$ " as its prompt; ``exit N`` ends it.
@@ -280,14 +287,15 @@ class FixtureHandler(SshServerHandler):
     def start_auth_keyboard_interactive(self, username, submethods):
         self.settings.record("keyboard-interactive", submethods)
         self._kbd_round = 0
-        rtnval = SshKeyboardInteractiveQuery("Fixture login", "Answer the questions.", list(KBD_PROMPTS))
+        rtnval = SshKeyboardInteractiveQuery("Fixture login", "Answer the questions.", list(self.settings.kbd_prompts))
         return rtnval
 
     def check_auth_keyboard_interactive(self, username, responses):
         self._kbd_round += 1
         result = SshAuthResult.DENIED
-        if username == USERNAME and len(responses) == 2 and secrets_equal(KBD_ANSWERS[0], responses[0]) and \
-                secrets_equal(KBD_ANSWERS[1], responses[1]):
+        answers = self.settings.kbd_answers
+        if username == USERNAME and len(answers) > 0 and len(responses) == len(answers) and \
+                all(secrets_equal(answer, response) for answer, response in zip(answers, responses)):
             result = SshAuthResult.SUCCESS
         elif username == USERNAME and len(responses) == 0:
             result = SshAuthResult.SUCCESS
@@ -437,6 +445,23 @@ class FixtureHandler(SshServerHandler):
             channel.stdout.write(str(len(data)).encode("ascii") + b"\n")
         elif verb == b"big":
             channel.stdout.write(pattern_bytes(int(argument)))
+        elif verb == b"status-first":
+            channel.send_exit_status(0)
+            time.sleep(0.3)
+            channel.stdout.write(pattern_bytes(int(argument)))
+        elif verb == b"rekey-big":
+            data = pattern_bytes(int(argument))
+            half = len(data) // 2
+            channel.stdout.write(data[:half])
+            self.settings.record("server-rekey", None)
+            self.connection.rekey()
+            channel.stdout.write(data[half:])
+        elif verb == b"rekey-count-stdin":
+            first = channel.stdin.read(65536)
+            self.settings.record("server-rekey", None)
+            self.connection.rekey()
+            rest = channel.stdin.read()
+            channel.stdout.write(str(len(first) + len(rest)).encode("ascii") + b"\n")
         elif verb == b"bigboth":
             size = int(argument)
             channel.stdout.write(pattern_bytes(size))
@@ -954,8 +979,15 @@ def port_is_closed(port: int) -> bool:
         probe = socket.create_connection((LOOPBACK, port), timeout=2)
     except OSError:
         return True
+    try:
+        # A connect to a closed port in the ephemeral range can, rarely, get that same port as its source and
+        # connect to itself (TCP simultaneous open), which is not a listener.
+        self_connected = probe.getsockname() == probe.getpeername()
+    except OSError:
+        self_connected = False
     probe.close()
-    return False
+    rtnval = self_connected
+    return rtnval
 
 
 def recv_exactly(sock: socket.socket, length: int) -> bytes:
@@ -1138,6 +1170,22 @@ def ssh_version(ssh_path: str) -> tuple:
     return rtnval
 
 
+# The SSH_ASKPASS answering script: argv[1] is the JSON file of (prompt fragment, answer) pairs, argv[2] the prompt.
+ASKPASS_SCRIPT = """
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as answers_file:
+    answers = json.load(answers_file)
+prompt = sys.argv[2] if len(sys.argv) > 2 else ""
+for fragment, answer in answers:
+    if fragment in prompt:
+        sys.stdout.write(answer + "\\n")
+        sys.exit(0)
+sys.exit(1)
+"""
+
+
 class OpenSshClientRunner:
     """
         Runs the OpenSSH ``ssh`` client against a test server as a bounded subprocess: an empty config file
@@ -1185,6 +1233,11 @@ class OpenSshClientRunner:
         arguments.extend(["{}@{}".format(USERNAME, LOOPBACK), command])
 
         run_env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": self.workdir}
+        if os.name == "nt":
+            # Without SYSTEMROOT a Windows program cannot use the network.
+            for name in ("SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "TEMP", "TMP"):
+                if name in os.environ:
+                    run_env[name] = os.environ[name]
         if env is not None:
             run_env.update(env)
 
@@ -1195,20 +1248,32 @@ class OpenSshClientRunner:
 
     def write_askpass(self, answers: Dict[str, str]) -> str:
         """
-            Writes an SSH_ASKPASS script that answers each prompt containing a key of ``answers`` with its value.
+            Writes an SSH_ASKPASS program that answers each prompt containing a key of ``answers`` with its value
+            (the first key that matches, in order) and fails for any other prompt.  The answering is done by a
+            Python script run with this interpreter; on POSIX a ``#!/bin/sh`` wrapper starts it, on Windows a
+            ``.cmd`` wrapper (Win32-OpenSSH runs SSH_ASKPASS as a program and cannot run a shell script).
 
-            :returns: The script path.
+            :returns: The path of the program to put in SSH_ASKPASS.
         """
-        script_path = os.path.join(self.workdir, "askpass.sh")
-        lines = ["#!/bin/sh", 'case "$1" in']
-        for fragment, answer in answers.items():
-            lines.append('  *"{}"*) printf "%s\\n" "{}" ;;'.format(fragment, answer))
-        lines.append("  *) exit 1 ;;")
-        lines.append("esac")
-        with open(script_path, "w", encoding="ascii") as script:
-            script.write("\n".join(lines) + "\n")
-        os.chmod(script_path, 0o700)
-        return script_path
+        import json
+        import sys
+        answers_path = os.path.join(self.workdir, "askpass-answers.json")
+        with open(answers_path, "w", encoding="utf-8") as answers_file:
+            json.dump(list(answers.items()), answers_file)
+        script_path = os.path.join(self.workdir, "askpass.py")
+        with open(script_path, "w", encoding="utf-8") as script:
+            script.write(ASKPASS_SCRIPT)
+        if os.name == "nt":
+            wrapper_path = os.path.join(self.workdir, "askpass.cmd")
+            with open(wrapper_path, "w", encoding="ascii", newline="\r\n") as wrapper:
+                wrapper.write('@"{}" -B -I "{}" "{}" %*\n'.format(sys.executable, script_path, answers_path))
+        else:
+            wrapper_path = os.path.join(self.workdir, "askpass.sh")
+            with open(wrapper_path, "w", encoding="utf-8") as wrapper:
+                wrapper.write('#!/bin/sh\nexec "{}" -B -I "{}" "{}" "$@"\n'.format(sys.executable, script_path,
+                                                                             answers_path))
+            os.chmod(wrapper_path, 0o700)
+        return wrapper_path
 
     def askpass_env(self, script_path: str) -> Dict[str, str]:
         rtnval = {"SSH_ASKPASS": script_path, "SSH_ASKPASS_REQUIRE": "force", "DISPLAY": ":0"}

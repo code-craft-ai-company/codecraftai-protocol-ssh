@@ -20,6 +20,8 @@ Highlights
   read-only); and an opt-in ``SshProcessHandler`` that runs real programs as the server's
   OS user.  It listens on 127.0.0.1 and denies everything by default.  See
   ``userguide/03-00-embedded-ssh-server.rst`` for the API and complete examples.
+- No ``paramiko``: the client covers what the suite used ``paramiko`` for. ``userguide/04-00-paramiko-migration.rst``
+  maps each ``paramiko`` name to its counterpart and lists the deliberate differences.
 
 Security Defaults
 =================
@@ -89,8 +91,11 @@ for each test class. It binds only to ``127.0.0.1`` on a free ephemeral port and
 (Ed25519, ECDSA P-256, RSA 3072), client keys and ``authorized_keys`` in a private (0700) temporary directory. It
 removes them all when the class ends, and it checks that no ``sshd`` process is left behind. It needs no root
 and no network, and it does not use or change ``~/.ssh`` or the system's sshd. The tests log in as the current
-OS user with public keys only. Password and keyboard-interactive login stay on the paramiko loopback tests in
-``test_loopback_endtoend.py``.
+OS user with public keys only. Password and keyboard-interactive login are tested against the package's own
+server instead, byte for byte against what OpenSSH's ``ssh`` sends (``server/test_client_userauth.py``). The
+fixture can restart sshd with one key exchange, host key, cipher or MAC algorithm at a time
+(``OpenSshServer.reconfigure``), which ``test_openssh_algorithms.py`` uses for the full algorithm matrix and the
+SHA-1-only legacy server.
 
 - Linux and macOS: ``sshd`` is found on ``PATH`` or in the usual ``sbin`` directories. The tests also need
   ``ssh-keygen`` (and ``ssh-agent`` / ``ssh-add`` for the agent tests).

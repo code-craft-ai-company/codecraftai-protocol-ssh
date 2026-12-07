@@ -1,6 +1,8 @@
 """
 SSH Keys Interface
 """
+import base64
+
 from abc import ABC, abstractmethod
 from typing import Optional
 
@@ -97,6 +99,14 @@ class HostKey(ABC):
         Return public key as bytes for transmission (OpenSSH format).
         """
         pass
+
+    def get_base64(self) -> str:
+        """
+            :returns: The public key blob in base64, the second field of an ``authorized_keys`` or ``known_hosts``
+                      line (``paramiko.PKey.get_base64``).
+        """
+        rtnval = base64.b64encode(bytes(self.as_bytes())).decode("ascii")
+        return rtnval
 
 class SshRSAKey(HostKey):
     """

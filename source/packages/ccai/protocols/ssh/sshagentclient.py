@@ -72,6 +72,15 @@ class SshAgentError(Exception):
     """
 
 
+def is_windows_pipe_path(path: str) -> bool:
+    """
+        :returns: True if ``path`` names a Windows named pipe (``\\\\.\\pipe\\...`` or ``//./pipe/...``), which is how
+                  the Windows OpenSSH agent is reached, rather than a Unix socket.
+    """
+    rtnval = path.startswith("\\\\.\\pipe\\") or path.startswith("//./pipe/")
+    return rtnval
+
+
 def default_agent_path() -> Optional[str]:
     """
         :returns: The agent socket from ``SSH_AUTH_SOCK``; on Windows the OpenSSH agent's pipe when the variable is
@@ -177,9 +186,9 @@ class SshAgentClient:
             raise SshAgentError("No ssh-agent is configured: the SSH_AUTH_SOCK environment variable is not set.")
 
         try:
-            if self.path.startswith("\\\\.\\pipe\\") or self.path.startswith("//./pipe/"):
+            if is_windows_pipe_path(self.path):
                 # Windows OpenSSH agent: a named pipe opened as a file.
-                self._pipe = open(self.path, "r+b", buffering=0)
+                self._pipe = self._open_pipe(self.path)
             else:
                 if not hasattr(socket, "AF_UNIX"):
                     raise SshAgentError("SSH_AUTH_SOCK names a Unix socket, which this platform does not support.")
@@ -195,6 +204,21 @@ class SshAgentClient:
             raise SshAgentError("The ssh-agent at SSH_AUTH_SOCK cannot be reached: {}".format(
                 conn_err.strerror or type(conn_err).__name__)) from conn_err
         return
+
+    @staticmethod
+    def _open_pipe(path: str):
+        """
+            Opens the Windows OpenSSH agent's named pipe (for example ``\\\\.\\pipe\\openssh-ssh-agent``) as an
+            unbuffered binary file for reading and writing, as Win32-OpenSSH's own clients do.  A pipe read is not
+            bounded by ``timeout`` (only a socket read is).
+
+            :param path: The pipe path.
+
+            :returns: The raw file object.
+            :raises: OSError if the pipe does not exist (the agent service is not running) or cannot be opened.
+        """
+        rtnval = open(path, "r+b", buffering=0)
+        return rtnval
 
     def close(self):
         """
@@ -325,7 +349,13 @@ class SshAgentClient:
         if self._sock is not None:
             self._sock.sendall(data)
         else:
-            self._pipe.write(data)
+            # A raw file write may take only part of the data.
+            view = memoryview(data)
+            while len(view) > 0:
+                written = self._pipe.write(view)
+                if written is None or written <= 0:
+                    raise SshAgentError("The ssh-agent stopped reading its pipe.")
+                view = view[written:]
             self._pipe.flush()
         return
 

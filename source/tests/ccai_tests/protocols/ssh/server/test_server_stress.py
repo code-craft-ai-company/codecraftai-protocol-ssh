@@ -1,8 +1,8 @@
 """
     W12 S4 concurrent stress and leak checks of the embeddable server.
 
-    - many concurrent clients (ours and paramiko) authenticating, running commands, using SFTP and direct-tcpip
-      forwards against one server
+    - many concurrent clients (ours, and OpenSSH's ``ssh`` and ``sftp`` as separate processes) authenticating,
+      running commands, using SFTP and direct-tcpip forwards (``ssh -W``) against one server
     - abrupt disconnects in the middle of the key exchange, of the authentication and of transfers, both as a
       FIN without SSH_MSG_DISCONNECT and as a TCP reset
     - the connection limit refuses, then recovers
@@ -16,8 +16,10 @@
 """
 
 import os
+import shutil
 import socket
 import struct
+import subprocess
 import sys
 import threading
 import time
@@ -27,7 +29,7 @@ import unittest
 from ccai.protocols.ssh import sshconstants
 from ccai.protocols.ssh.server import SshServerAspects, SshServerConfig
 
-from ccai_tests.protocols.ssh.opensshfixture import LoopbackEchoServer, wait_until
+from ccai_tests.protocols.ssh.opensshfixture import LoopbackEchoServer, find_openssh_tool, run_tool, wait_until
 from ccai_tests.protocols.ssh.server.s4support import (
     fd_count_reason,
     is_process_wide_thread,
@@ -38,18 +40,23 @@ from ccai_tests.protocols.ssh.server.serverfixture import (
     LOOPBACK,
     PASSWORD,
     USERNAME,
+    OpenSshClientRunner,
     RawSocketPeer,
     SshServerTestCase,
+    find_ssh,
     frame_cleartext,
     kexinit_payload,
     pattern_bytes,
 )
 from ccai_tests.protocols.ssh.server.test_server_negative import CLIENT_VERSION, _disconnects_in
 
-try:
-    import paramiko
-except ImportError:
-    paramiko = None
+# OpenSSH's clients, the independent implementation in the concurrent runs.
+SSH_PATH = find_ssh()
+SFTP_PATH = shutil.which("sftp")
+SSH_KEYGEN_PATH = find_openssh_tool("ssh-keygen", None)
+OPENSSH_SKIP_REASON = None
+if SSH_PATH is None or SFTP_PATH is None or SSH_KEYGEN_PATH is None:
+    OPENSSH_SKIP_REASON = "OpenSSH's 'ssh', 'sftp' and 'ssh-keygen' are needed for the OpenSSH clients."
 
 SCALE = stress_scale()
 # Seconds the server gets to notice a vanished client and release everything it held.
@@ -236,8 +243,8 @@ class StressTestCase(SshServerTestCase):
         sftp.stat("/")
         sftp.close()
         client.close()
-        if paramiko is not None:
-            self.paramiko_session(server, 0, rounds=1)
+        if OPENSSH_SKIP_REASON is None:
+            self.openssh_session(server, 0, rounds=1, warm_up=True)
         self.assertTrue(wait_until(lambda: len(server.connections) == 0, SETTLE_TIMEOUT))
         return
 
@@ -290,50 +297,84 @@ class StressTestCase(SshServerTestCase):
             os.rmdir(local_dir)
         return
 
-    def paramiko_session(self, server, index: int, rounds: int):
-        for round_number in range(rounds):
-            client = paramiko.SSHClient()
-            client.set_missing_host_key_policy(paramiko.RejectPolicy())
-            name = "[{}]:{}".format(LOOPBACK, server.port)
-            for key in server.host_keys:
-                client.get_host_keys().add(name, key.get_name(),
-                                           paramiko.PKey.from_type_string(key.get_name(), key.as_bytes()))
-            try:
-                client.connect(LOOPBACK, port=server.port, username=USERNAME, password=PASSWORD, look_for_keys=False,
-                               allow_agent=False, timeout=20, banner_timeout=20, auth_timeout=30)
-                marker = "pm-{}-{}".format(index, round_number)
-                stdin, stdout, stderr = client.exec_command("echo " + marker, timeout=30)
-                stdin.channel.shutdown_write()
-                self.assertEqual(stdout.read(), marker.encode("ascii") + b"\n")
-                self.assertEqual(stdout.channel.recv_exit_status(), 0)
+    def openssh_user_key(self) -> str:
+        """
+            An Ed25519 user key generated with ssh-keygen and authorized, made once per test (before the baseline,
+            by warm_up).
+        """
+        if getattr(self, "_openssh_key", None) is None:
+            path = os.path.join(self.private_dir(), "id_ed25519")
+            run_tool([SSH_KEYGEN_PATH, "-q", "-t", "ed25519", "-N", "", "-C", "s4-test", "-f", path], timeout=60)
+            self.settings.authorized_keys.load(path + ".pub")
+            self._openssh_key = path
+        return self._openssh_key
 
-                sftp = client.open_sftp()
-                try:
-                    payload = pattern_bytes(32 * 1024, seed=1000 + index)
-                    with sftp.open("/{}.bin".format(marker), "wb") as remote_file:
-                        remote_file.write(payload)
-                    with sftp.open("/{}.bin".format(marker), "rb") as remote_file:
-                        self.assertEqual(remote_file.read(), payload)
-                finally:
-                    sftp.close()
+    def openssh_session(self, server, index: int, rounds: int, warm_up: bool = False):
+        """
+            One worker of OpenSSH clients, each a separate process and connection: ``ssh`` running a command (with
+            the user key or, every other round, the password through SSH_ASKPASS), ``sftp -b`` putting and getting
+            a file, and ``ssh -W`` relaying through a direct-tcpip channel to the echo service.
+        """
+        identity = self.openssh_user_key()
+        workdir = os.path.join(self.local_root, "openssh-{}{}".format(index, "-warm" if warm_up else ""))
+        os.makedirs(workdir, exist_ok=True)
+        runner = OpenSshClientRunner(SSH_PATH, workdir)
+        runner.write_known_hosts(server)
+        askpass_env = runner.askpass_env(runner.write_askpass({"password": PASSWORD}))
+        try:
+            for round_number in range(rounds):
+                marker = "os-{}-{}{}".format(index, round_number, "-warm" if warm_up else "")
+                if (index + round_number) % 2 == 0:
+                    completed = runner.run(server, "echo " + marker, identity=identity, timeout=60)
+                else:
+                    completed = runner.run(server, "echo " + marker, batch=False, env=askpass_env, timeout=60,
+                                           options=["-o", "PreferredAuthentications=password",
+                                                    "-o", "NumberOfPasswordPrompts=1"])
+                self.assertEqual((completed.returncode, completed.stdout), (0, marker.encode("ascii") + b"\n"),
+                                 completed.stderr[-600:])
 
-                channel = client.get_transport().open_channel("direct-tcpip", (LOOPBACK, self.echo.port),
-                                                              (LOOPBACK, 41000 + index), timeout=30)
-                try:
-                    channel.settimeout(30)
-                    channel.sendall(marker.encode("ascii"))
-                    echoed = bytearray()
-                    while len(echoed) < len(marker):
-                        chunk = channel.recv(64)
-                        if len(chunk) == 0:
-                            break
-                        echoed.extend(chunk)
-                    self.assertEqual(bytes(echoed), marker.encode("ascii"))
-                finally:
-                    channel.close()
-            finally:
-                client.close()
+                payload = pattern_bytes(32 * 1024, seed=1000 + index)
+                with open(os.path.join(workdir, "up.bin"), "wb") as local_file:
+                    local_file.write(payload)
+                batch_path = os.path.join(workdir, "batch")
+                with open(batch_path, "w", encoding="utf-8") as batch_file:
+                    batch_file.write("put up.bin /{0}.bin\nget /{0}.bin down.bin\n".format(marker))
+                completed = subprocess.run(
+                    [SFTP_PATH, "-F", runner.config_path, "-P", str(server.port),
+                     "-o", "UserKnownHostsFile={}".format(runner.known_hosts_path),
+                     "-o", "GlobalKnownHostsFile={}".format(os.devnull), "-o", "StrictHostKeyChecking=yes",
+                     "-o", "LogLevel=ERROR", "-o", "ConnectTimeout=10", "-o", "BatchMode=yes",
+                     "-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none", "-i", identity, "-b", batch_path,
+                     "{}@{}".format(USERNAME, LOOPBACK)],
+                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=workdir,
+                    env=dict(runner_environment(workdir)), timeout=60, check=False,
+                    start_new_session=(os.name != "nt"))
+                self.assertEqual(completed.returncode, 0, completed.stderr[-600:])
+                with open(os.path.join(workdir, "down.bin"), "rb") as back_file:
+                    self.assertEqual(back_file.read(), payload)
+                if warm_up:
+                    os.remove(os.path.join(self.root, "{}.bin".format(marker)))
+
+                completed = runner.run(server, "", identity=identity, input_data=marker.encode("ascii"),
+                                       options=["-W", "{}:{}".format(LOOPBACK, self.echo.port)], timeout=60)
+                self.assertEqual((completed.returncode, completed.stdout), (0, marker.encode("ascii")),
+                                 completed.stderr[-600:])
+        finally:
+            shutil.rmtree(workdir, ignore_errors=True)
         return
+
+
+def runner_environment(workdir: str) -> dict:
+    """
+        The environment of an OpenSSH client process: PATH, HOME pointing at its private directory, and on
+        Windows what a program needs to start and use the network.
+    """
+    rtnval = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": workdir}
+    if os.name == "nt":
+        for name in ("SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "TEMP", "TMP"):
+            if name in os.environ:
+                rtnval[name] = os.environ[name]
+    return rtnval
 
 
 # ----------------------------------------------------------------------------------------------------------------
@@ -343,9 +384,9 @@ class TestConcurrentClients(StressTestCase):
 
     def test_concurrent_clients_authenticate_execute_transfer_and_forward(self):
         own_workers = 4 * SCALE
-        paramiko_workers = 2 * SCALE if paramiko is not None else 0
+        openssh_workers = 2 * SCALE if OPENSSH_SKIP_REASON is None else 0
         rounds = 2 * SCALE
-        workers = own_workers + paramiko_workers
+        workers = own_workers + openssh_workers
         server = self.start_server(config=stress_config(workers))
         self.warm_up(server)
         files_before = len(os.listdir(self.root))
@@ -355,7 +396,7 @@ class TestConcurrentClients(StressTestCase):
             if index < own_workers:
                 self.own_session(server, index, rounds)
             else:
-                self.paramiko_session(server, index, rounds)
+                self.openssh_session(server, index, rounds)
             return
 
         self.run_workers(workers, work, "client", timeout=180.0 * SCALE)
@@ -364,16 +405,17 @@ class TestConcurrentClients(StressTestCase):
         self.assertEqual(len(os.listdir(self.root)) - files_before, workers * rounds)
         return
 
-    @unittest.skipIf(paramiko is None, "paramiko is not installed: the own-client half runs in the test above")
-    def test_paramiko_clients_alone(self):
+    @unittest.skipIf(OPENSSH_SKIP_REASON is not None, OPENSSH_SKIP_REASON or "")
+    def test_openssh_clients_alone(self):
         workers = 3 * SCALE
         server = self.start_server(config=stress_config(workers))
         self.warm_up(server)
         baseline = self.snapshot()
-        self.run_workers(workers, lambda index: self.paramiko_session(server, index, SCALE), "paramiko",
+        self.run_workers(workers, lambda index: self.openssh_session(server, index, SCALE), "openssh",
                          timeout=120.0 * SCALE)
         self.assert_no_errors()
-        self.assert_back_to(baseline, server, "after {} paramiko clients".format(workers))
+        self.assert_back_to(baseline, server, "after {} OpenSSH clients".format(workers))
+        self.assertEqual(len(os.listdir(self.root)), workers * SCALE)
         return
 
 

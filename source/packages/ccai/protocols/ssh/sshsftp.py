@@ -16,6 +16,14 @@ from ccai.protocols.ssh.sshpacket import SshPacket
 logger = logging.getLogger(__name__)
 
 class SshSFTPAttributes:
+    """
+        The attributes of a remote file (draft-ietf-secsh-filexfer-02 section 5), with the field names of
+        ``paramiko.SFTPAttributes`` and :func:`os.stat`: ``st_size``, ``st_uid``, ``st_gid``, ``st_mode``,
+        ``st_atime`` and ``st_mtime`` (``None`` when the server did not send one).  The entries of
+        :meth:`SshSFTPClient.listdir_attr` also have ``filename`` and ``longname`` (the server's ``ls -l`` style
+        line, which ``str()`` returns).
+    """
+
     def __init__(self, size=None, uid=None, gid=None, mode=None, atime=None, mtime=None):
         self.st_size = size
         self.st_uid = uid
@@ -23,14 +31,30 @@ class SshSFTPAttributes:
         self.st_mode = mode
         self.st_atime = atime
         self.st_mtime = mtime
-        
+        self.filename = None
+        self.longname = None
+
+    def __str__(self) -> str:
+        rtnval = self.longname if self.longname is not None else repr(self)
+        return rtnval
+
+    def __repr__(self) -> str:
+        rtnval = "SshSFTPAttributes(filename={!r}, size={}, mode={})".format(
+            self.filename, self.st_size, oct(self.st_mode) if self.st_mode is not None else None)
+        return rtnval
+
     @classmethod
     def from_attrs(cls, attrs):
         # Helper to create from parsed attributes dict (TODO)
         return cls()
 
-class SshSFTPError(Exception):
-    pass
+class SshSFTPError(OSError):
+    """
+        An SFTP operation failed.  It is an :class:`OSError`, as paramiko's ``IOError`` is, so callers written
+        against ``paramiko.SFTPClient`` that catch ``IOError``/``OSError`` handle every SFTP failure (D66).  When the
+        server answered with a status, :attr:`sftp_status` holds its SSH_FX_* code; otherwise it is None.
+    """
+    sftp_status: Optional[int] = None
 
 class SshSFTPFileNotFoundError(SshSFTPError, FileNotFoundError):
     """
@@ -75,6 +99,28 @@ class SshSFTPClient:
         self.extensions = {}
         self.channel.request_subsystem("sftp")
         self._init_sftp()
+
+    @classmethod
+    def from_transport(cls, transport, window_size=None, max_packet_size=None) -> "SshSFTPClient":
+        """
+            Starts an SFTP session on a new session channel of an authenticated transport, as
+            ``paramiko.SFTPClient.from_transport``.
+
+            :param transport: The :class:`SshTransport` of a connected :class:`SshClient` (``get_transport()``).
+            :param window_size: Not used (paramiko compatibility); the channel has the client's default window.
+            :param max_packet_size: Not used (paramiko compatibility).
+
+            :returns: The SFTP client; :meth:`close` without a handle ends the session and its channel.
+            :raises: SemanticError before the client has authenticated; ConnectionError if the server refuses the
+                     channel; SshSFTPError if it refuses the "sftp" subsystem.
+        """
+        channel = transport.open_session()
+        try:
+            rtnval = cls(channel)
+        except BaseException:
+            channel.close()
+            raise
+        return rtnval
 
     def _init_sftp(self):
         """
@@ -208,6 +254,19 @@ class SshSFTPClient:
         List directory contents.  The special entries "." and ".." are left out, as they are by
         ``paramiko.SFTPClient.listdir`` and :func:`os.listdir`.
         """
+        rtnval = [entry.filename for entry in self.listdir_attr(path)]
+        return rtnval
+
+    def listdir_attr(self, path: str = ".") -> list:
+        """
+            Lists a directory with the attributes the server sends with each name, as
+            ``paramiko.SFTPClient.listdir_attr``: no extra request per entry.  "." and ".." are left out.
+
+            :param path: The directory.
+
+            :returns: A list of :class:`SshSFTPAttributes` with ``filename`` and ``longname`` set.
+            :raises: FileNotFoundError, PermissionError, SshSFTPError
+        """
         remote_path = self._adjust_cwd(path)
 
         # Open directory
@@ -238,10 +297,12 @@ class SshSFTPClient:
                     count = pkt.get_uint32()
                     for _ in range(count):
                         filename = pkt.get_string().decode('utf-8')
-                        pkt.get_string() # consume the 'longname' field; only the filename is listed
-                        self._parse_attrs(pkt) # consume attrs
+                        longname = pkt.get_string().decode('utf-8', errors='replace')
+                        attributes = self._parse_attrs(pkt)
                         if filename != "." and filename != "..":
-                            items.append(filename)
+                            attributes.filename = filename
+                            attributes.longname = longname
+                            items.append(attributes)
                 elif msg_id == sshconstants.SSH_FXP_STATUS:
                      self._check_status(payload, req_id) # Will raise EOF or error
                      break
@@ -723,13 +784,19 @@ class SshSFTPClient:
             if status_code == sshconstants.SSH_FX_NO_SUCH_FILE:
                 if len(message) == 0:
                     message = os.strerror(errno.ENOENT)
-                raise SshSFTPFileNotFoundError(errno.ENOENT, message, path)
+                notfound_err = SshSFTPFileNotFoundError(errno.ENOENT, message, path)
+                notfound_err.sftp_status = status_code
+                raise notfound_err
             if status_code == sshconstants.SSH_FX_PERMISSION_DENIED:
                 if len(message) == 0:
                     message = os.strerror(errno.EACCES)
-                raise SshSFTPPermissionError(errno.EACCES, message, path)
+                denied_err = SshSFTPPermissionError(errno.EACCES, message, path)
+                denied_err.sftp_status = status_code
+                raise denied_err
 
             err_msg = f"SFTP Error Code: {status_code}"
             if len(message) > 0:
                 err_msg = f"SFTP Error Code: {status_code} ({message})"
-            raise SshSFTPError(err_msg)
+            status_err = SshSFTPError(err_msg)
+            status_err.sftp_status = status_code
+            raise status_err

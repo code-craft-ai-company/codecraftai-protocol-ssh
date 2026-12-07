@@ -5,6 +5,8 @@ import logging
 import os
 import threading
 import time
+from ccai.errors.exceptions import SemanticError
+
 from ccai.protocols.ssh import sshconstants
 from ccai.protocols.ssh.sshpacket import SshPacket
 
@@ -31,7 +33,53 @@ LEGACY_PUBLICKEY_ALGORITHMS = ("ssh-rsa",)
 MAX_KEYBOARD_INTERACTIVE_PROMPTS = 100
 
 class SshAuthError(Exception):
-    pass
+    """
+        The server refused an authentication request, or authentication could not be completed.
+
+        :param message: What failed.
+        :param allowed_types: The methods the server said may continue (SSH_MSG_USERAUTH_FAILURE, RFC 4252
+                              section 5.1), as paramiko's ``BadAuthenticationType.allowed_types``; empty when the
+                              server did not say.
+        :param partial_success: True when the method succeeded but the server requires a further one.
+    """
+
+    def __init__(self, message: str = "Authentication failed", allowed_types=None, partial_success: bool = False):
+        super().__init__(message)
+        self.allowed_types = list(allowed_types) if allowed_types is not None else []
+        self.partial_success = partial_success
+        return
+
+
+class SshPasswordKeyboardInteractiveHandler:
+    """
+        The keyboard-interactive handler of the password fallback (RFC 4256): it answers the account password to a
+        round with exactly one prompt that does not echo (the password prompt of a PAM stack), and an empty list to
+        a round without prompts (some servers send one after the password).  Any other round, for example a
+        one-time code or several questions, is refused with SshAuthError: the password is never sent as the answer
+        to a question it does not belong to.  Its ``repr`` never shows the password.
+
+        :param password: The account password the caller gave to :meth:`SshClient.connect`.
+    """
+
+    def __init__(self, password: str):
+        self._password = password
+        return
+
+    def __call__(self, title: str, instructions: str, prompts: list) -> list:
+        if len(prompts) == 0:
+            rtnval = []
+        elif len(prompts) == 1 and prompts[0][1] is False:
+            rtnval = [self._password]
+        else:
+            # The prompt texts come from the server and are not quoted; the count and the echo flags are enough.
+            err_msg = ("The server's keyboard-interactive round has {} prompt(s) (echo: {}); the password fallback "
+                       "answers only a single prompt that does not echo.  Pass keyboard_interactive_handler= to "
+                       "answer other questions.").format(len(prompts), [echo for _, echo in prompts])
+            raise SshAuthError(err_msg)
+        return rtnval
+
+    def __repr__(self) -> str:
+        return "SshPasswordKeyboardInteractiveHandler(password=<redacted>)"
 
 class SshAuthAgent:
     """
@@ -59,6 +107,9 @@ class SshAuthAgent:
         # server's latest SSH_MSG_USERAUTH_INFO_REQUEST as (title, instructions, prompts) until it is answered.
         self._keyboard_interactive_active = False
         self._info_request = None
+        # The text of the server's SSH_MSG_USERAUTH_BANNER (RFC 4252 section 5.4), or None if it sent none; also
+        # recorded on the transport for SshTransport.get_banner() (paramiko's Transport.get_banner()).
+        self.banner = None
 
     def request_userauth_service(self):
         """
@@ -261,6 +312,12 @@ class SshAuthAgent:
                     err_msg = "The keyboard-interactive handler returned {} responses for {} prompts.".format(
                         len(responses), len(prompts))
                     raise SshAuthError(err_msg)
+                for response in responses:
+                    if not isinstance(response, (str, bytes)):
+                        # The answers are secrets: only their type is named.
+                        err_msg = "The keyboard-interactive handler returned a '{}' response; each must be a " \
+                                  "'str'.".format(type(response).__name__)
+                        raise SemanticError(err_msg)
 
                 reply = SshPacket(sshconstants.SSH_MSG_USERAUTH_INFO_RESPONSE)
                 reply.add_uint32(len(responses))
@@ -339,14 +396,18 @@ class SshAuthAgent:
             self.partial_success = partial_success
             if partial_success is True:
                 self.last_exception = SshAuthError(
-                    f"Authentication succeeded partially; the server requires a further method. Allowed: {methods}")
+                    f"Authentication succeeded partially; the server requires a further method. Allowed: {methods}",
+                    allowed_types=methods, partial_success=True)
             else:
-                self.last_exception = SshAuthError(f"Authentication failed. Allowed: {methods}")
+                self.last_exception = SshAuthError(f"Authentication failed. Allowed: {methods}",
+                                                   allowed_types=methods)
             self.event.set()
         elif msg_id == sshconstants.SSH_MSG_USERAUTH_BANNER:
-            # RFC 4252 section 5.4 says UTF-8, but the banner is only logged: a server that sends other bytes must
-            # not end the connection (UnicodeDecodeError on the reader thread did).
+            # RFC 4252 section 5.4 says UTF-8, but a server that sends other bytes must not end the connection
+            # (UnicodeDecodeError on the reader thread did), so undecodable bytes are replaced.
             banner = packet.get_string().decode('utf-8', errors='replace')
+            self.banner = banner
+            self.transport.banner = banner
             logger.info(f"Auth Banner: {banner}")
         elif msg_id == sshconstants.SSH_MSG_USERAUTH_INFO_REQUEST and self._keyboard_interactive_active is True:
             # Number 60 is method specific; it is an INFO_REQUEST only during keyboard-interactive.

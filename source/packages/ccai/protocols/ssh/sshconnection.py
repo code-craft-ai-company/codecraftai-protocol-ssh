@@ -61,6 +61,80 @@ CHANNEL_REQUEST_FAILURE_HINTS = {
                  "sshd_config).",
 }
 
+class SshChannelOpenError(ConnectionError):
+    """
+        The peer refused to open a channel (SSH_MSG_CHANNEL_OPEN_FAILURE, RFC 4254 section 5.1), as paramiko's
+        ``ChannelException``: ``code`` is the reason code (for example SSH_OPEN_ADMINISTRATIVELY_PROHIBITED = 1,
+        SSH_OPEN_CONNECT_FAILED = 2) and ``text`` the peer's description.  It is a ConnectionError, which is what a
+        refusal raised before.
+
+        :param message: The error message.
+        :param code: The reason code.
+        :param text: The peer's description of the failure.
+    """
+
+    def __init__(self, message: str, code: int, text: str):
+        super().__init__(message)
+        self.code = code
+        self.text = text
+        return
+
+
+class _ChannelReadyEvent:
+    """
+        The descriptor behind :meth:`SshChannel.fileno`: the read end of a socket pair that is readable while the
+        channel has data for :meth:`SshChannel.recv` or its stream has ended, so a channel can be passed to
+        ``select.select`` with sockets (paramiko's channels allow it).  A socket pair works with select on POSIX and
+        on Windows.  The state is decided under one lock from the channel's own state, so data that arrives while a
+        reader drains the event can never leave it cleared.
+    """
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._reader, self._writer = socket.socketpair()
+        self._reader.setblocking(False)
+        self._is_set = False
+        self._closed = False
+        return
+
+    def fileno(self) -> int:
+        rtnval = self._reader.fileno()
+        return rtnval
+
+    def update(self, ready: bool):
+        """
+            Makes the read end readable when ``ready`` is True, and drains it otherwise.
+
+            :param ready: Whether the channel has something for recv() now.  The caller computes it inside
+                          :meth:`locked` when the decision must be atomic with the channel's state.
+        """
+        if self._closed is True:
+            return
+        if ready is True and self._is_set is False:
+            self._writer.send(b"\x01")
+            self._is_set = True
+        elif ready is False and self._is_set is True:
+            try:
+                self._reader.recv(64)
+            except BlockingIOError:
+                # Nothing to drain: the byte was already taken.
+                pass
+            self._is_set = False
+        return
+
+    @property
+    def lock(self) -> threading.Lock:
+        return self._lock
+
+    def close(self):
+        with self._lock:
+            if self._closed is False:
+                self._closed = True
+                self._reader.close()
+                self._writer.close()
+        return
+
+
 class SshChannel(threading.Thread):
     """
     Represents a logical channel within the SSH connection.
@@ -144,6 +218,41 @@ class SshChannel(threading.Thread):
         # Guards the window accounting and the 'closed' flag, and wakes senders that are blocked on an
         # exhausted remote window when a WINDOW_ADJUST arrives or the channel closes.
         self._window_condition = threading.Condition(threading.Lock())
+        # The descriptor of fileno(), created on first use.
+        self._ready_event = None
+        self._ready_event_lock = threading.Lock()
+        return
+
+    def fileno(self) -> int:
+        """
+            A descriptor that is readable while :meth:`recv` or :meth:`recv_stderr` has something to return without
+            waiting (data, or the end of the stream), so the channel can be passed to ``select.select``, as
+            paramiko's ``Channel.fileno`` (which is also set by either stream).
+            It is created on the first call and released by :meth:`close`.
+
+            :returns: The descriptor (a socket, so select accepts it on Windows too).
+        """
+        with self._ready_event_lock:
+            event = self._ready_event
+            if event is None:
+                event = _ChannelReadyEvent()
+                self._ready_event = event
+        self._update_ready_event()
+        rtnval = event.fileno()
+        return rtnval
+
+    def _update_ready_event(self):
+        """
+            Brings the fileno() descriptor in line with what recv() has: called after data or the end of the stream
+            arrives and after recv() took data.  The readiness is read under the event's lock, so it is never
+            decided from a state older than the last change.
+        """
+        event = self._ready_event
+        if event is not None:
+            with event.lock:
+                ready = self.recv_ready() or self.recv_stderr_ready() or self.eof_received is True or \
+                    self.closed is True
+                event.update(ready)
         return
 
     def open(self):
@@ -340,6 +449,7 @@ class SshChannel(threading.Thread):
                      channel timeout set with :meth:`settimeout` expires (paramiko's behaviour).
         """
         data = self._read_with_channel_timeout(self.in_buffer, self._in_pending, self._recv_lock, size, timeout)
+        self._update_ready_event()
         return data
 
     def recv_stderr(self, size: int = 1024, timeout: Optional[float] = None) -> bytes:
@@ -358,6 +468,7 @@ class SshChannel(threading.Thread):
         """
         data = self._read_with_channel_timeout(self.in_stderr_buffer, self._in_stderr_pending,
                                                self._recv_stderr_lock, size, timeout)
+        self._update_ready_event()
         return data
 
     def _read_with_channel_timeout(self, stream_buffer: Queue, pending: bytearray, reader_lock: threading.Lock,
@@ -460,6 +571,7 @@ class SshChannel(threading.Thread):
         """
         self.in_buffer.put(b"")
         self.in_stderr_buffer.put(b"")
+        self._update_ready_event()
         return
 
     def close(self):
@@ -473,6 +585,12 @@ class SshChannel(threading.Thread):
             # Wake any sender that is blocked on an exhausted remote window so it can fail fast.
             self._window_condition.notify_all()
             remote_id = self._claim_close_locked()
+
+        # The fileno() descriptor belongs to this channel; the application is done with it once it closes it.
+        with self._ready_event_lock:
+            event, self._ready_event = self._ready_event, None
+        if event is not None:
+            event.close()
 
         if remote_id is not None:
             self._send_close(remote_id)
@@ -952,7 +1070,7 @@ class SshChannel(threading.Thread):
                         "The SSH peer refused to open a '{}' channel.".format(kind), kind, timeout, wait_start,
                         ["REASON: {} ({})".format(reason_name, reason_code),
                          "DESCRIPTION: {}".format(description)])
-                    raise ConnectionError(err_msg)
+                    raise SshChannelOpenError(err_msg, reason_code, description)
 
                 if self.closed is True:
                     err_msg = self._format_open_wait_error(
@@ -1052,6 +1170,7 @@ class SshChannel(threading.Thread):
                 logger.warning("SSH peer sent %d bytes on channel local_id=%s after SSH_MSG_CHANNEL_EOF "
                                "(RFC 4254 section 5.3); keeping them.", data_length, self.local_id)
             self.in_buffer.put(data)
+            self._update_ready_event()
         return
 
     def handle_extended_data(self, data_type_code: int, data: bytes):
@@ -1070,8 +1189,10 @@ class SshChannel(threading.Thread):
         if data_length > 0:
             if data_type_code == sshconstants.SSH_EXTENDED_DATA_STDERR and self.combine_stderr is True:
                 self.in_buffer.put(data)
+                self._update_ready_event()
             elif data_type_code == sshconstants.SSH_EXTENDED_DATA_STDERR:
                 self.in_stderr_buffer.put(data)
+                self._update_ready_event()
             else:
                 logger.debug("Discarding %d bytes of extended data of unsupported type %d on channel local_id=%s.",
                              data_length, data_type_code, self.local_id)
