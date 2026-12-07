@@ -1168,6 +1168,36 @@ class TestForwardingNegative(ServerNegativeTestCase):
         self.assertTrue(peer.transport.is_active())
         return
 
+    def test_data_in_flight_after_the_server_closed_a_forward_is_discarded(self):
+        # The echo server ends its side after our EOF, so the server sends EOF and CLOSE.  Data the client sent
+        # before it saw that CLOSE is in flight, not an overrun (RFC 4254 section 5.3): it is dropped without the
+        # window check, even well past the window (this ordering made the test above fail on Windows).
+        self.settings.allow_direct = [(LOOPBACK, self.echo.port)]
+        server = self.start_server(config=SshServerConfig(max_packet_size=1024, window_size=4096))
+        peer = self.authenticated_peer(server)
+        confirmation = self.open_direct(peer)
+        self.assertEqual(confirmation.payload[0], sshconstants.SSH_MSG_CHANNEL_OPEN_CONFIRMATION)
+        confirmation.get_uint32()
+        server_channel = confirmation.get_uint32()
+        peer.send_channel_eof(server_channel)
+        deadline = time.monotonic() + 10
+        closed = False
+        while not closed and time.monotonic() < deadline:
+            message = peer.next_message(skip=(sshconstants.SSH_MSG_CHANNEL_WINDOW_ADJUST,))
+            closed = message.payload[0] == sshconstants.SSH_MSG_CHANNEL_CLOSE
+        self.assertTrue(closed, "the server did not close the forward after both ends were done")
+        for _ in range(8):
+            peer.send_channel_data(server_channel, b"z" * 1024)
+        close = SshPacket(sshconstants.SSH_MSG_CHANNEL_CLOSE)
+        close.add_uint32(server_channel)
+        peer.transport.send_packet(close)
+        # The server handles messages in order: a new forward opening proves the data above did not end the
+        # connection.
+        second = self.open_direct(peer)
+        self.assertEqual(second.payload[0], sshconstants.SSH_MSG_CHANNEL_OPEN_CONFIRMATION)
+        self.assertTrue(peer.transport.is_active())
+        return
+
     def test_window_overrun_on_a_direct_tcpip_channel_disconnects(self):
         from unittest import mock
         from ccai.protocols.ssh.server import sshserverchannel
