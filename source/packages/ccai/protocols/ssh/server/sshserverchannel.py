@@ -383,10 +383,18 @@ class SshServerChannel(SshChannel):
     def handle_extended_data(self, data_type_code: int, data: bytes):
         """
             Handles SSH_MSG_CHANNEL_EXTENDED_DATA.  The client's side of a channel has no extended data, so it
-            is discarded and its window given back at once.
+            is discarded and its window given back at once.  Like data, extended data that arrives after the
+            server closed the channel was in flight and is discarded without the window check.
 
             :raises: ProtocolError for an oversized packet or a window overrun.
         """
+        with self._window_condition:
+            closing = self.closed
+        if closing is True:
+            logger.debug("Discarding %d bytes of extended data the SSH client sent on channel %s after the server "
+                         "closed it.", len(data), self.local_id)
+            return
+
         self._check_received_length(len(data))
         self._charge_local_window(len(data))
         if len(data) > 0:

@@ -27,6 +27,15 @@ MAX_PACKET_LENGTH = 256 * 1024
 # RFC 4253 section 4.2: the identification string, including its CR LF, is at most 255 characters.
 MAX_VERSION_LINE_LENGTH = 255
 
+# The client role reads the lines a server may send before its identification string (RFC 4253 section 4.2).
+# Like OpenSSH (SSH_MAX_BANNER_LEN, SSH_MAX_PRE_BANNER_LINES) each line and their number are bounded, so a peer
+# that never sends a line end, or sends lines forever, cannot make the client buffer without limit.
+MAX_PRE_VERSION_LINE_LENGTH = 8192
+MAX_PRE_VERSION_LINES = 1024
+
+# RFC 4253 section 6: every packet carries at least four bytes of random padding.
+MIN_PADDING_LENGTH = 4
+
 # The key exchange methods, most preferred first, and the hash each one uses for the exchange hash and the key
 # derivation (RFC 8731 for curve25519-sha256, RFC 5656 for ecdh-sha2-nistp*, RFC 8268 for the
 # diffie-hellman-group14/16 SHA-2 methods).
@@ -195,6 +204,13 @@ CLOSE_JOIN_TIMEOUT = 5.0
 class SshNegotiationError(ProtocolError):
     """
         The two sides of a key exchange have no algorithm in common in some category (RFC 4253 section 7.1).
+    """
+
+
+class SshMacError(ProtocolError):
+    """
+        A received packet failed its MAC check (RFC 4253 section 6.4): it was corrupted or forged on the way.  The
+        message keeps the words "MAC Verification Failed" of the plain Exception this used to be.
     """
 
 
@@ -455,10 +471,10 @@ class SshTransport(threading.Thread):
         """
         if isinstance(error, SshNegotiationError):
             rtnval = (sshconstants.SSH_DISCONNECT_KEY_EXCHANGE_FAILED, "No matching algorithm")
+        elif isinstance(error, SshMacError):
+            rtnval = (sshconstants.SSH_DISCONNECT_MAC_ERROR, "Corrupted MAC on input")
         elif isinstance(error, (ProtocolError, IndexError, ValueError, struct.error)):
             rtnval = (sshconstants.SSH_DISCONNECT_PROTOCOL_ERROR, "Protocol error")
-        elif "MAC Verification Failed" in str(error):
-            rtnval = (sshconstants.SSH_DISCONNECT_MAC_ERROR, "Corrupted MAC on input")
         else:
             rtnval = (sshconstants.SSH_DISCONNECT_BY_APPLICATION, "Closed by server")
         return rtnval
@@ -628,20 +644,36 @@ class SshTransport(threading.Thread):
         self.sock.sendall(v_str)
 
     def _receive_version(self):
-        # Spec says we can receive lines before the version string.
-        # We must look for "SSH-"
-        buf = b""
+        """
+            The client role's read of the server's identification string (RFC 4253 section 4.2).  The server may
+            send other lines first; they are discarded.  Each line is bounded to MAX_PRE_VERSION_LINE_LENGTH
+            bytes and at most MAX_PRE_VERSION_LINES lines are read, as OpenSSH bounds them, so a server that never
+            ends a line, or never stops sending lines, cannot make the client buffer or wait without limit.
+
+            :raises: ConnectionError if the server closes the connection first; ProtocolError if a line or the
+                     number of lines exceeds its bound.
+        """
+        buf = bytearray()
+        lines_seen = 0
         while True:
             recv = self.sock.recv(1)
             if not recv:
                 raise ConnectionError("Connection closed while waiting for version")
-            buf += recv
+            buf.extend(recv)
             if buf.endswith(b"\n"):
-                line = buf.strip()
+                line = bytes(buf).strip()
                 if line.startswith(b"SSH-"):
                     self.remote_version = line.decode('utf-8')
                     break
-                buf = b"" # Discard non-version lines
+                buf = bytearray() # Discard non-version lines
+                lines_seen += 1
+                if lines_seen >= MAX_PRE_VERSION_LINES:
+                    raise ProtocolError("The SSH server sent {} lines without an identification string.".format(
+                        lines_seen))
+            elif len(buf) >= MAX_PRE_VERSION_LINE_LENGTH:
+                raise ProtocolError("The SSH server sent a line longer than {} bytes before its identification "
+                                    "string.".format(MAX_PRE_VERSION_LINE_LENGTH))
+        return
 
     def send_packet(self, packet: SshPacket):
         """
@@ -1019,19 +1051,10 @@ class SshTransport(threading.Thread):
              # first_block[4:] + data
              
              full_data = first_block[4:] + data
-             
-             # Padding length is first byte
-             pad_len = full_data[0]
-             
-             # Payload is restart
-             # payload = full_data[1 : -pad_len]
-             # Check bounds
-             if pad_len > len(full_data) - 1:
-                 raise ValueError("Invalid padding length")
-                 
-             payload = full_data[1 : len(full_data) - pad_len]
-             
-             # TODO: Check MAC (read mac_len bytes)
+
+             # The MAC is checked before anything in the packet is interpreted (as OpenSSH does): a forged or
+             # corrupted padding length must fail as a MAC error, not as a distinguishable padding error that
+             # would tell an attacker something about the decrypted bytes.
              if self.hmac_in_key and self.mac_len_in > 0:
                  mac = self._read_bytes(self.mac_len_in)
                  if not mac or len(mac) < self.mac_len_in:
@@ -1057,7 +1080,9 @@ class SshTransport(threading.Thread):
                  # A constant time comparison: how long a mismatch takes must not tell a forger how many
                  # leading bytes of its MAC were right.
                  if constant_time.bytes_eq(mac, expected_mac) is not True:
-                     raise Exception("MAC Verification Failed!")
+                     raise SshMacError("MAC Verification Failed!")
+
+             payload = self._payload_from_packet(full_data)
 
              # The sequence number of this packet, for an SSH_MSG_UNIMPLEMENTED answer (RFC 4253 section 11.4).
              received_seqno = self.seqno_in
@@ -1076,6 +1101,36 @@ class SshTransport(threading.Thread):
         except (ConnectionError, struct.error) as e:
             logger.warning(f"Read error: {e}")
             raise e
+
+    def _payload_from_packet(self, packet_body: bytes) -> bytes:
+        """
+            Takes the payload out of a decrypted (and authenticated) packet body: padding_length || payload ||
+            padding (RFC 4253 section 6).
+
+            :param packet_body: The packet after its length field.
+
+            :returns: The payload.
+            :raises: ProtocolError if the padding length does not fit the packet, or (server role) is shorter than
+                     the four bytes RFC 4253 section 6 requires.  The client role accepts short padding, as it always
+                     has; refusing it there too is a pending decision (D25).
+        """
+        pad_len = packet_body[0]
+        problem = None
+        if pad_len > len(packet_body) - 1:
+            problem = "is longer than the packet"
+        elif self.server_mode is True and pad_len < MIN_PADDING_LENGTH:
+            problem = "is shorter than the minimum of {} bytes".format(MIN_PADDING_LENGTH)
+
+        if problem is not None:
+            err_msg_lines = [
+                "The SSH peer sent a packet whose padding length {}.".format(problem),
+                "PADDING LENGTH: {}".format(pad_len),
+                "PACKET LENGTH: {}".format(len(packet_body)),
+            ]
+            raise ProtocolError(os.linesep.join(err_msg_lines))
+
+        payload = packet_body[1:len(packet_body) - pad_len]
+        return payload
 
     @staticmethod
     def _check_packet_length(packet_len: int, block_size: int):
@@ -1130,6 +1185,12 @@ class SshTransport(threading.Thread):
     def _process_packet(self, packet: SshPacket):
         # Extract message ID
         if not packet.payload:
+            if self.server_mode is True:
+                # A packet without a message number is malformed (RFC 4253 section 6: the payload starts with it),
+                # and skipping it silently would also let it slip past the strict key exchange rule that the
+                # peer's SSH_MSG_KEXINIT is its first packet.  OpenSSH disconnects too.  The client role still
+                # skips it (refusing it there is a pending decision, D25).
+                raise ProtocolError("The SSH peer sent a packet with an empty payload.")
             return
 
         msg_id = packet.payload[0]
@@ -1876,7 +1937,8 @@ class SshTransport(threading.Thread):
             # RFC 5656 section 3.1; the blob is validated (curve identifier, point on the curve) by the parser.
             return public_key_from_blob(data)
         else:
-            logger.warning(f"Unknown host key type: {key_type}")
+            # The type name comes from the peer: %r keeps control bytes out of the log.
+            logger.warning("Unknown host key type: %r", key_type)
             return None
 
     def _compute_shared_secret(self, server_f: int) -> int:

@@ -12,6 +12,7 @@ __credits__ = []
 
 
 import os
+import socket
 
 from typing import Mapping, Optional, Sequence
 
@@ -38,7 +39,8 @@ DEFAULT_MAX_CHANNELS_PER_CONNECTION = 10
 DEFAULT_MAX_PACKET_SIZE = 32 * 1024
 DEFAULT_WINDOW_SIZE = 2 * 1024 * 1024
 DEFAULT_MAX_AUTH_ATTEMPTS = 6
-DEFAULT_LISTEN_BACKLOG = 16
+# The platform's listen() maximum, as sshd uses; the kernel caps it further (D63: a burst of 48 connects overflowed 16).
+DEFAULT_LISTEN_BACKLOG = min(socket.SOMAXCONN, 65535)
 # sshd ignores environment variables beyond 128 per session; remote forwards have no sshd limit, but each one is a
 # listening socket and a thread, so they are bounded like channels.
 DEFAULT_MAX_ENVIRONMENT_VARIABLES = 128

@@ -344,7 +344,9 @@ class SshAuthAgent:
                 self.last_exception = SshAuthError(f"Authentication failed. Allowed: {methods}")
             self.event.set()
         elif msg_id == sshconstants.SSH_MSG_USERAUTH_BANNER:
-            banner = packet.get_string().decode('utf-8')
+            # RFC 4252 section 5.4 says UTF-8, but the banner is only logged: a server that sends other bytes must
+            # not end the connection (UnicodeDecodeError on the reader thread did).
+            banner = packet.get_string().decode('utf-8', errors='replace')
             logger.info(f"Auth Banner: {banner}")
         elif msg_id == sshconstants.SSH_MSG_USERAUTH_INFO_REQUEST and self._keyboard_interactive_active is True:
             # Number 60 is method specific; it is an INFO_REQUEST only during keyboard-interactive.
