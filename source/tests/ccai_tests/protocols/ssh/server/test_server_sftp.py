@@ -1623,9 +1623,10 @@ class ConfinedRootTests:
                     result.close()
                 self.assertNotEqual(result, SECRET)
                 self.assertTrue(stat.S_ISLNK(os.lstat(self.in_root("victim")).st_mode))
-                if os.path.realpath(self.in_root("victim")) == os.path.realpath(outside_secret):
-                    # The link (not the file) may have been touched; the outside file never.
-                    self.assertEqual(os.stat(outside_secret).st_mtime > 1, True)
+                # The swapped-in link points at the outside file.  The link itself may have been changed (macOS has
+                # lchmod, so mode 000 lands on the link and makes it unreadable: no realpath() here); the outside
+                # file never.
+                self.assertGreater(os.stat(outside_secret).st_mtime, 1)
         self.assert_outside_untouched()
         return
 
