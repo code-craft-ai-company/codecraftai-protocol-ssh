@@ -71,7 +71,7 @@ OUTPUT_CHUNK_SIZE = 32 * 1024
 
 # Runs in the child of every POSIX session, then executes the program (``sys.argv[2]`` with ``sys.argv[3:]``).
 # - Signal dispositions and the signal mask are reset to their defaults, as sshd does for its sessions: a signal
-#   the server process ignores (for example SIGINT when it was started with SIGINT ignored) would otherwise stay
+#   the server process ignores (for example SIGINT when nohup started it) would otherwise stay
 #   ignored across exec, and ^C or a client's "signal" request would do nothing.
 # - With ``sys.argv[1] == "tty"`` the terminal on fd 0 becomes the controlling terminal of a new session, so the line
 #   discipline delivers ^C as SIGINT and the window size as SIGWINCH.
