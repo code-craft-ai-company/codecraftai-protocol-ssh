@@ -58,7 +58,10 @@ def check_ctrl_c_interrupts_the_foreground_program(testcase: "ProcessTestCase"):
     client = testcase.connect_client(server)
     channel = client.invoke_shell(term="xterm", width=80, height=24)
     testcase.track(channel.close)
-    channel.send("echo SLEEPING$((1+1)); sleep 30\n")
+    # The foreground job prints the marker itself: the shell makes a job the terminal's foreground process group
+    # before it runs, so a ^C typed after the marker reaches the job.  (An 'echo' run by the shell itself would
+    # print before 'sleep' is the foreground job, and a ^C in that gap is taken by the shell; seen on macOS.)
+    channel.send("sh -c 'echo SLEEPING$((1+1)); exec sleep 30'\n")
     channel_read_until(channel, b"SLEEPING2")
     started = time.monotonic()
     # The terminal turns ^C into SIGINT for the foreground job and echoes it as "^C".
@@ -325,9 +328,9 @@ if __name__ == "__main__":
 @unittest.skipIf(os.name == "nt", POSIX_SKIP)
 class TestProcessHandlerResetsSignals(ProcessTestCase):
     """
-        The server process ignores SIGINT, as it does when a CI runner or nohup starts it that way (seen on the
-        macos-latest runner).  An ignored signal survives exec, so the handler resets the signals of every session
-        it starts; otherwise ^C and "signal" requests would do nothing.  setUp runs on the main thread, where
+        The server process ignores SIGINT, as it does when nohup or a service manager starts it that way.  An
+        ignored signal survives exec, so the handler resets the signals of every session it starts; otherwise ^C
+        and "signal" requests would do nothing.  setUp runs on the main thread, where
         signal handlers can be set; the test methods run in a worker thread.
     """
 
