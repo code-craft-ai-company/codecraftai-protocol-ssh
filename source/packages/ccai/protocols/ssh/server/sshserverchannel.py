@@ -13,6 +13,7 @@ __credits__ = []
 
 
 import logging
+import re
 import socket
 import threading
 
@@ -30,6 +31,7 @@ from ccai.protocols.ssh.server.sshserverforwarding import (
     close_socket_quietly,
     connect_failure_reason,
 )
+from ccai.protocols.ssh.server.sshsftpserver import DEFAULT_SFTP_LIMITS, SshSftpLimits
 from ccai.protocols.ssh.server.sshserversession import (
     SshExitSignal,
     parse_break_request,
@@ -57,6 +59,10 @@ GLOBAL_REQUEST_KEEPALIVE = "keepalive@openssh.com"
 GLOBAL_REQUEST_NO_MORE_SESSIONS = "no-more-sessions@openssh.com"
 GLOBAL_REQUEST_TCPIP_FORWARD = "tcpip-forward"
 GLOBAL_REQUEST_CANCEL_TCPIP_FORWARD = "cancel-tcpip-forward"
+
+# A subsystem name (RFC 4254 section 6.5): printable ASCII, bounded before the handler sees it.
+MAX_SUBSYSTEM_NAME_LENGTH = 64
+_SUBSYSTEM_NAME_PATTERN = re.compile(rb"\A[\x21-\x7e]{1,64}\Z")
 
 # The authorized_keys restrictions the server enforces itself (sshd(8) AUTHORIZED_KEYS FILE FORMAT): "restrict"
 # implies all of them.
@@ -183,9 +189,11 @@ class SshServerChannel(SshChannel):
         self.local_window = window_size
         self.max_packet_size = max_packet_size
         self.send_timeout = send_timeout
-        # The program request (exec or shell) accepted on this channel, or None.
+        # The program request (exec, shell or subsystem) accepted on this channel, or None.
         self.program_request = None
         self.command = None
+        # The subsystem name of an accepted subsystem request, for example "sftp".
+        self.subsystem = None
         # Session requests accepted before the program starts.
         self.pty = None
         self.environment = {}
@@ -438,7 +446,8 @@ class SshServerConnectionLayer(SshConnection):
 
     def __init__(self, server_connection, transport, handler, *, max_channels: int, window_size: int,
                  max_packet_size: int, send_timeout: float, max_environment_variables: int = 128,
-                 max_remote_forwards: int = 10, connect_timeout: float = 10.0, channel_open_timeout: float = 30.0):
+                 max_remote_forwards: int = 10, connect_timeout: float = 10.0, channel_open_timeout: float = 30.0,
+                 sftp_limits: SshSftpLimits = DEFAULT_SFTP_LIMITS):
         super().__init__(transport)
         self.server_connection = server_connection
         self.handler = handler
@@ -450,6 +459,8 @@ class SshServerConnectionLayer(SshConnection):
         self.max_remote_forwards = max_remote_forwards
         self.connect_timeout = connect_timeout
         self.channel_open_timeout = channel_open_timeout
+        # The bounds of the SFTP sessions of this connection (read by serve_sftp()).
+        self.sftp_limits = sftp_limits
         self.no_more_sessions = False
         # The listeners of the client's remote forwards; guarded by 'lock'.
         self.remote_forwards = []
@@ -790,10 +801,9 @@ class SshServerConnectionLayer(SshConnection):
     def handle_channel_request(self, channel: SshServerChannel, request_type: str, want_reply: bool,
                                packet: SshPacket):
         """
-            Serves a channel request through the handler.  Session channels accept "exec", "shell", "pty-req",
-            "window-change", "env", "signal" and "break"; every other request (x11-req,
-            auth-agent-req@openssh.com, subsystem, unknown ones) and every request on a forwarding channel is
-            refused.
+            Serves a channel request through the handler.  Session channels accept "exec", "shell", "subsystem",
+            "pty-req", "window-change", "env", "signal" and "break"; every other request (x11-req,
+            auth-agent-req@openssh.com, unknown ones) and every request on a forwarding channel is refused.
 
             :raises: ProtocolError for a malformed request.
         """
@@ -816,6 +826,20 @@ class SshServerConnectionLayer(SshConnection):
             if is_session and self._program_may_start(channel):
                 if self.handler.check_channel_shell_request(channel) is True:
                     channel.program_request = request_type
+                    succeeded = True
+                    start_program = True
+
+        elif request_type == "subsystem":
+            name_bytes = packet.get_string()
+            self._check_request_end(packet, request_type)
+            if _SUBSYSTEM_NAME_PATTERN.match(name_bytes) is None:
+                logger.info("Refusing a subsystem request on channel %s: the name is not 1 to %s printable ASCII "
+                            "characters.", channel.local_id, MAX_SUBSYSTEM_NAME_LENGTH)
+            elif is_session and self._program_may_start(channel):
+                name = name_bytes.decode("ascii")
+                if self.handler.check_channel_subsystem_request(channel, name) is True:
+                    channel.program_request = request_type
+                    channel.subsystem = name
                     succeeded = True
                     start_program = True
 
@@ -893,14 +917,16 @@ class SshServerConnectionLayer(SshConnection):
 
     def _run_program(self, channel: SshServerChannel):
         """
-            The worker thread of an exec or shell request: runs the handler, then reports the exit status (or
-            signal) and closes the channel.  SemanticError and ConfigurationError are not caught; the channel is
+            The worker thread of an exec, shell or subsystem request: runs the handler, then reports the exit
+            status (or signal) and closes the channel.  SemanticError and ConfigurationError are not caught; the channel is
             still closed.
         """
         result = EXEC_FAILURE_STATUS
         try:
             if channel.program_request == "shell":
                 outcome = self.handler.run_shell_request(channel)
+            elif channel.program_request == "subsystem":
+                outcome = self.handler.run_subsystem_request(channel, channel.subsystem)
             else:
                 outcome = self.handler.run_exec_request(channel, channel.command)
             if outcome is None:

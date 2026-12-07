@@ -15,7 +15,9 @@ Highlights
 - An embeddable SSH server, ``ccai.protocols.ssh.server`` (``SshServer`` plus an application ``SshServerHandler``):
   publickey, password and keyboard-interactive authentication; exec, shell, PTYs, environment, signals and exit
   signals on session channels; local (``direct-tcpip``) and remote (``tcpip-forward``) port forwarding with a
-  loopback-only default bind policy; and an opt-in ``SshProcessHandler`` that runs real programs as the server's
+  loopback-only default bind policy; the ``sftp`` subsystem (SFTP v3 with OpenSSH's extensions) behind a
+  filesystem handler interface, with an opt-in ``SshConfinedSftpHandler`` confined to one directory (optionally
+  read-only); and an opt-in ``SshProcessHandler`` that runs real programs as the server's
   OS user.  It listens on 127.0.0.1 and denies everything by default.  See
   ``userguide/03-00-embedded-ssh-server.rst`` for the API and complete examples.
 

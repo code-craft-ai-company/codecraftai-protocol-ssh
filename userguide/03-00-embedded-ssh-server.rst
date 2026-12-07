@@ -9,8 +9,9 @@ transport, key and algorithm-policy code, listens on ``127.0.0.1`` unless told o
 the application's handler does not allow.  It serves authentication (publickey, password, keyboard-interactive),
 session channels (``exec``, ``shell``, ``pty-req``, ``window-change``, ``env``, ``signal``, ``break``, with
 ``exit-status`` and ``exit-signal``) and port forwarding (``direct-tcpip``, ``tcpip-forward`` /
-``cancel-tcpip-forward``), each only when the handler allows it.  Subsystems (SFTP) come in a later stage; X11 and
-agent forwarding are always refused.  ``SshProcessHandler`` is an opt-in handler that runs real programs.
+``cancel-tcpip-forward``) and the ``sftp`` subsystem (SFTP version 3), each only when the handler allows it.  X11
+and agent forwarding are always refused.  ``SshProcessHandler`` is an opt-in handler that runs real programs, and
+``SshConfinedSftpHandler`` an opt-in SFTP filesystem confined to one directory.
 
 Public API
 ==========
@@ -31,6 +32,9 @@ Public API
     (128 ``env`` requests per session; later ones are refused without asking the handler), ``max_remote_forwards``
     (10 listeners per connection), ``allow_legacy_algorithms`` (``False``: the SHA-1 algorithms are offered only
     with this opt-in) and ``disabled_algorithms`` (``{"kex"|"keys"|"ciphers"|"macs"|"pubkeys": [names]}``).
+    SFTP: ``sftp_max_handles`` (64 open files and directories per session; more are refused with
+    ``SSH_FX_FAILURE``), ``sftp_max_packet_length`` (256 KiB, OpenSSH's; 34000 to 16 MiB: a longer message ends
+    the session) and ``sftp_max_read_length`` (256 KiB - 1024; a longer READ is answered short, as OpenSSH does).
 
 ``SshServerAspects(auth_timeout=120, send_timeout=300, shutdown_timeout=10, connect_timeout=10, channel_open_timeout=30)`` (seconds)
     A client that has not authenticated within ``auth_timeout`` is disconnected; a write to a client that does
@@ -86,6 +90,13 @@ Public API
       client as a ``forwarded-tcpip`` channel naming the address as the client sent it and the port bound.  The
       listener closes on ``cancel-tcpip-forward`` (address and bound port) and when the connection ends;
       ``connection.port_forwards()`` lists ``(bind address, port)`` pairs.
+    - ``check_channel_subsystem_request(channel, name)`` -> ``bool`` (``False`` by default).  Names that are not
+      1 to 64 printable ASCII characters are refused without asking; so is a subsystem after a program started.
+      ``run_subsystem_request(channel, name)`` runs it on the channel's own thread: by default it serves
+      ``"sftp"`` with the handler from ``create_sftp_handler(channel)`` and ends any other name with status 255.
+    - ``create_sftp_handler(channel)`` -> the :class:`SshSftpHandler` for one SFTP session.  The default is the
+      base ``SshSftpHandler``, which denies every operation; return an ``SshConfinedSftpHandler`` (or a subclass of
+      ``SshSftpHandler``) to serve files.
 
 ``SshExitSignal(signal_name, core_dumped=False, message="", language="")``
     Returned from ``run_exec_request`` / ``run_shell_request`` (or passed to ``channel.finish``) to report
@@ -109,6 +120,50 @@ Public API
       ``kill_grace`` seconds, SIGKILL; no thread outlives the channel.
     - Windows: ``exec`` runs through ``cmd.exe /c`` without a PTY; ``pty-req`` and ``shell`` are refused, and the
       signals Windows defines (TERM, INT, ABRT, ...) terminate the process.
+
+``SshSftpHandler``
+    The filesystem behind an SFTP session: every request goes through it, and every method denies
+    (``SshSftpError(SSH_FX_PERMISSION_DENIED)``) unless a subclass implements it.  Paths are ``str`` as the client
+    sent them (UTF-8, other bytes as surrogate escapes; a NUL is refused before the handler is asked).
+
+    - ``realpath``, ``stat``, ``lstat``, ``setstat(path, attributes)``, ``remove``, ``mkdir(path, attributes)``,
+      ``rmdir``, ``rename``, ``readlink``, ``symlink(target, link_path)``; ``open(path, flags, attributes)``
+      returns an ``SshSftpFile`` (``read``, ``write``, ``stat``, ``setstat``, ``fsync``, ``statvfs``, ``close``),
+      ``opendir(path)`` an ``SshSftpDirectory`` (``read_names(max_count)``, ``close``).  Returning anything else
+      is a ``SemanticError``.
+    - ``extensions`` lists the OpenSSH extensions it implements (``posix-rename@openssh.com`` ->
+      ``posix_rename``, ``statvfs@openssh.com`` -> ``statvfs``, ``hardlink@openssh.com`` -> ``hardlink``,
+      ``fstatvfs@openssh.com`` and ``fsync@openssh.com`` on the file); only those are offered and served.
+      ``limits@openssh.com`` is always offered (the server answers it from the configuration).
+    - ``session_started(channel)`` / ``session_ended()`` bracket the session; the server closes every handle still
+      open before ``session_ended``, also when the channel or connection ends.
+    - Raise ``SshSftpError(code, message)`` or let an ``OSError`` through (mapped as OpenSSH's sftp-server maps
+      errno; the message is the error's standard text, never the file name).  Any other exception answers
+      ``SSH_FX_FAILURE`` and is logged; ``SemanticError`` and ``ConfigurationError`` are never caught.
+    - Values: ``SshSftpAttributes(size, uid, gid, permissions, atime, mtime, extended)`` (``None`` = not sent / not
+      changed; ``from_stat(os.stat_result)``), ``SshSftpName(filename, longname, attributes)``,
+      ``SshSftpVfsStats``, ``format_longname(...)`` (``ls -l`` lines as OpenSSH writes them).
+
+``SshConfinedSftpHandler(root, *, read_only=False, use_dir_fd=None)``
+    An opt-in filesystem (never the default) that shows the directory ``root`` as ``/``, with the server's own OS
+    user and permissions.  Paths resolve with chroot semantics: ``..`` stops at the root, absolute paths and
+    absolute symbolic link targets start at the root, and a link that points outside (there before, or created by
+    a client) resolves to a path inside.  SYMLINK stores the target relative and normalized inside the root, so
+    the link stays inside for every reader; RENAME, posix-rename and hard links resolve both paths the same way
+    and a hard link is made to the entry itself, never to a link's target.  Only regular files are opened (a FIFO
+    or device cannot block or reach hardware).  ``read_only=True`` refuses every change with
+    ``SSH_FX_PERMISSION_DENIED``.  Offers posix-rename, statvfs, fstatvfs, hardlink and fsync.
+
+    Race safety: on POSIX (``DIR_FD_SUPPORTED``) every component is opened relative to the directory before it
+    with ``O_NOFOLLOW`` and each operation uses that directory's descriptor, so a symbolic link swapped in during
+    a request is detected or not followed.  Residual risks: a local process that can write inside and outside the
+    root and moves a directory out of the root while a request walks through it can make that one request work
+    in the moved directory; a hard link that a local user made inside the root to a file outside is the same
+    file (no filesystem can tell it apart).  SFTP clients can do neither.  Without directory descriptors (Windows,
+    or ``use_dir_fd=False``) each component is checked with ``lstat`` and opened files are compared with the check
+    afterwards, which leaves a race window for path operations other than open.  On Windows, junctions and
+    other non-link reparse points are refused, and so are names Windows would reinterpret (``:``, ``\``,
+    ``CON``, trailing dots or spaces).
 
 ``SshAuthResult``
     ``DENIED``, ``SUCCESS``, ``PARTIAL_SUCCESS`` (more methods required: change what ``get_allowed_auths``
@@ -146,6 +201,18 @@ Protocol
   the advertised maximum or beyond the window ends the connection.
 - Malformed messages end the connection with ``SSH_MSG_DISCONNECT``; unexpected ones are answered with
   ``SSH_MSG_UNIMPLEMENTED``.  Passwords, answers and keys are never logged.
+- SFTP is version 3 (draft-ietf-secsh-filexfer-02) with OpenSSH's behaviour where they differ: the server
+  answers version 3 to any client version; SYMLINK takes the target first and the link second; RENAME refuses an
+  existing target (posix-rename replaces it); REALPATH of ``""`` is ``"."``; READDIR does not list ``.`` and
+  ``..``.  Every length and count is checked before anything is allocated.  A message before INIT, a second
+  INIT, or a message longer than ``sftp_max_packet_length`` (answered with ``SSH_FX_BAD_MESSAGE`` first) ends the
+  session, as with OpenSSH; a malformed request is answered ``SSH_FX_BAD_MESSAGE``, an unknown type or extension
+  ``SSH_FX_OP_UNSUPPORTED``, a bogus or closed handle ``SSH_FX_FAILURE``, and the session goes on.  Handles are
+  never reused.  Not implemented: ``lsetstat``, ``expand-path``, ``copy-data``, ``home-directory``,
+  ``users-groups-by-id`` and ``check-file`` extensions, SFTP versions 4-6.
+- ``scp``: OpenSSH 9.0 and later copy over the ``sftp`` subsystem.  Legacy ``scp -O`` runs ``scp -t`` /
+  ``scp -f`` through an ``exec`` request, which only a handler that runs programs (``SshProcessHandler``) serves,
+  unconfined, as the server's OS user.
 
 Example
 =======
@@ -241,6 +308,55 @@ authorized_keys file, then ``ssh -p 2222 operator@127.0.0.1 'echo hello'``.
 
    if __name__ == "__main__":
        main(*sys.argv[1:3])
+
+SFTP example
+============
+
+An SFTP-only server for the ``transfer`` account, confined to one directory (``read_only=True`` for a download
+server); ``sftp -P 2222 transfer@127.0.0.1`` and ``scp -P 2222 file transfer@127.0.0.1:`` work against it:
+
+.. code-block:: python
+
+   from ccai.protocols.ssh.server import (
+       SshAuthorizedKeys,
+       SshConfinedSftpHandler,
+       SshServer,
+       SshServerConfig,
+       SshServerHandler,
+   )
+   from ccai.protocols.ssh.sshkeys import load_server_host_key_file
+
+
+   class TransferHandler(SshServerHandler):
+
+       def __init__(self, authorized_keys, root):
+           super().__init__()
+           self.authorized_keys = authorized_keys
+           self.root = root
+           return
+
+       def get_allowed_auths(self, username):
+           return ["publickey"] if username == "transfer" else []
+
+       def check_auth_publickey(self, username, key):
+           return self.authorized_keys.check(key, self.connection.remote_ip, connection=self.connection)
+
+       def check_channel_open(self, kind, channel):
+           return kind == "session"
+
+       def check_channel_subsystem_request(self, channel, name):
+           return name == "sftp"
+
+       def create_sftp_handler(self, channel):
+           return SshConfinedSftpHandler(self.root)
+
+
+   keys = SshAuthorizedKeys()
+   keys.load("authorized_keys")
+   config = SshServerConfig(sftp_max_handles=16)
+   with SshServer(lambda: TransferHandler(keys, "/srv/transfer"), [load_server_host_key_file("host_key")],
+                  port=2222, config=config) as server:
+       input("Serving /srv/transfer over SFTP; Enter to stop\n")
 
 Process handler and forwarding example
 ======================================

@@ -20,6 +20,8 @@ import ipaddress
 from typing import List, Optional, Sequence, Tuple, Union
 
 from ccai.protocols.ssh.server.sshserversession import SshExitSignal, SshPtyRequest
+from ccai.protocols.ssh.server.sshsftphandler import SshSftpHandler
+from ccai.protocols.ssh.server.sshsftpserver import SFTP_SUBSYSTEM_NAME, serve_sftp
 
 # The user authentication methods the server implements (RFC 4252 sections 7 and 8, RFC 4256).  "none" is always
 # refused: it only tells the client which methods it may use.
@@ -222,7 +224,8 @@ class SshServerHandler:
 
     def check_channel_exec_request(self, channel, command: bytes) -> bool:
         """
-            Decides whether the client may run ``command`` on a session channel (RFC 4254 section 6.5).  When it
+            Decides whether the client may run ``command`` on a session channel (RFC 4254 section 6.5).  Legacy
+            ``scp -O`` arrives this way ("scp -t" / "scp -f"), so :class:`SshProcessHandler` serves it.  When it
             returns True the server confirms the request and then calls :meth:`run_exec_request` on a new thread.
 
             :param channel: The :class:`SshServerChannel`.
@@ -247,6 +250,56 @@ class SshServerHandler:
         err_msg = "{} accepted an exec request but does not implement run_exec_request().".format(
             type(self).__name__)
         raise NotImplementedError(err_msg)
+
+    # ----------------------------------------------------------------------------------------------------------
+    # Subsystems (RFC 4254 section 6.5) and SFTP
+
+    def check_channel_subsystem_request(self, channel, name: str) -> bool:
+        """
+            Decides whether the client may start the subsystem ``name`` (for example "sftp") on a session channel.
+            When it returns True the server confirms the request and then calls :meth:`run_subsystem_request` on a
+            new thread.  The name is printable ASCII of at most 64 bytes; other names are refused before this is
+            called.
+
+            :param channel: The :class:`SshServerChannel`.
+            :param name: The subsystem name.
+
+            :returns: True to accept; False by default.
+        """
+        return False
+
+    def run_subsystem_request(self, channel, name: str) -> Optional[Union[int, SshExitSignal]]:
+        """
+            Serves an accepted subsystem request, on its own thread, like :meth:`run_exec_request`.  The default
+            serves "sftp" with the filesystem :meth:`create_sftp_handler` returns (an SFTP version 3 server,
+            bounded by the server configuration's ``sftp_*`` limits) and knows no other subsystem.
+
+            :param channel: The :class:`SshServerChannel`.
+            :param name: The subsystem name.
+
+            :returns: The exit status, ``None`` (0) or an :class:`SshExitSignal`.
+        """
+        if name != SFTP_SUBSYSTEM_NAME:
+            err_msg = "{} accepted the subsystem {!r} but does not implement run_subsystem_request() for it.".format(
+                type(self).__name__, name)
+            raise NotImplementedError(err_msg)
+
+        rtnval = serve_sftp(channel, self.create_sftp_handler(channel))
+        return rtnval
+
+    def create_sftp_handler(self, channel) -> SshSftpHandler:
+        """
+            Makes the filesystem of a new SFTP session; every SFTP operation goes through it.  The default
+            :class:`SshSftpHandler` denies every operation (SSH_FX_PERMISSION_DENIED).  Return an
+            :class:`SshConfinedSftpHandler` (opt-in) to serve one directory, or your own handler for a virtual
+            filesystem.  Called once per session.
+
+            :param channel: The :class:`SshServerChannel` of the session (``channel.username`` is the user).
+
+            :returns: The session's :class:`SshSftpHandler`.
+        """
+        rtnval = SshSftpHandler()
+        return rtnval
 
     # ----------------------------------------------------------------------------------------------------------
     # Interactive sessions (RFC 4254 sections 6.2 to 6.10, RFC 4335)
