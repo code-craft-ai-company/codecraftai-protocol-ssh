@@ -104,17 +104,22 @@ def stress_config(workers: int, **options) -> SshServerConfig:
     return rtnval
 
 
-def abort_socket(sock: socket.socket, reset: bool):
+def abort_socket(sock: socket.socket, reset: bool, *, shared: bool = False):
     """
-        Ends a TCP connection abruptly, without SSH_MSG_DISCONNECT: a reset (SO_LINGER 0) or a plain FIN.  A reader
-        thread blocked in recv() on the socket wakes up either way.
+        Ends a TCP connection abruptly, without SSH_MSG_DISCONNECT: a reset (SO_LINGER 0) or a plain FIN.
+
+        :param shared: True when other threads (a client's reader, a writer) may be blocked on the socket.  Closing
+                       a descriptor other threads are blocked on does not release the socket at once (seen on the
+                       macOS gate: nothing reached the server, which then waited in recv() for ever), so a shared
+                       socket is shut down first, which acts at once and wakes them; a reset then follows the FIN.
+                       A socket only the caller uses gets a pure reset.
     """
     try:
         if reset is True:
             # struct linger is two ints on POSIX, two unsigned shorts on Windows.
             linger = struct.pack("HH", 1, 0) if os.name == "nt" else struct.pack("ii", 1, 0)
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, linger)
-            sock.shutdown(socket.SHUT_RD)
+            sock.shutdown(socket.SHUT_RDWR if shared else socket.SHUT_RD)
         else:
             sock.shutdown(socket.SHUT_RDWR)
     except OSError:
@@ -405,7 +410,7 @@ class TestAbruptDisconnects(StressTestCase):
             peer.transport.send_packet(request)
             peer.next_message(timeout=30)
         finally:
-            abort_socket(peer.transport.sock, reset)
+            abort_socket(peer.transport.sock, reset, shared=True)
             peer.close()
         return
 
@@ -419,7 +424,7 @@ class TestAbruptDisconnects(StressTestCase):
             while received < 100000 and time.monotonic() < deadline:
                 received += len(channel.recv(65536, timeout=1.0))
             self.assertGreaterEqual(received, 100000)
-            abort_socket(client.transport.sock, reset)
+            abort_socket(client.transport.sock, reset, shared=True)
         finally:
             client.close()
         return
@@ -450,7 +455,7 @@ class TestAbruptDisconnects(StressTestCase):
             writer = threading.Thread(target=keep_writing, name="ccai-s4-sftp-writer-{}".format(index), daemon=True)
             writer.start()
             time.sleep(0.05)
-            abort_socket(client.transport.sock, reset)
+            abort_socket(client.transport.sock, reset, shared=True)
             stop.set()
             writer.join(30)
             self.assertFalse(writer.is_alive(), "the SFTP writer hung after its connection was aborted")
